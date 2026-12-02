@@ -7,6 +7,7 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "pydantic>=2.10.6,<3.0.0",
     "httpx>=0.27,<0.29",
+    "numpy>=1.26,<3.0",       # M6 向量检索：暴力点积，不引向量数据库
     "pypdf>=6.0,<7.0",        # M5 文本层 PDF 解析（轻量）；复杂版式解析由 docling 提供
     "docling>=2.141,<3.0",    # M5 推荐解析器（AI 版面模型），Python 3.13 兼容性已验证
 ]
@@ -14,6 +15,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3,<9.0",
+]
+embedding = [
+    # M6 BGE-M3 本地推理。默认装 CPU 版 torch 即可：2.6k 块约 5 分钟，实验够用。
+    "torch>=2.4",
+    "transformers>=4.40",
 ]
 
 [build-system]
