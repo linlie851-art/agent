@@ -20,7 +20,7 @@ from paper_evidence_qa.ids import deterministic_id
 from paper_evidence_qa.schemas.common import ErrorCode
 from paper_evidence_qa.schemas.domain import Chunk, KBVersion
 
-CHUNK_STRATEGY = "fixed-v1"
+CHUNK_STRATEGY = "fixed-v2"
 
 
 class IngestService:

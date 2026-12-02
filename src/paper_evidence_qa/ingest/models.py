@@ -51,7 +51,7 @@ class ParsedDocument(BaseSchema):
 
 
 class IngestOptions(BaseSchema):
-    """分块参数。策略固定 ``fixed-v1``，只暴露尺寸与重叠两个参数位。"""
+    """分块参数。策略固定 ``fixed-v2``，只暴露尺寸与重叠两个参数位。"""
 
     chunk_size: int = Field(default=1200, ge=1)
     chunk_overlap: int = Field(default=150, ge=0)

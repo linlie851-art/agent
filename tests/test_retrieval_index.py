@@ -139,7 +139,7 @@ class TestEmbeddingModelBinding:
                     chunk_count=3,
                     parser_name="pypdf",
                     parser_version="6.21.1",
-                    chunk_strategy="fixed-v1",
+                    chunk_strategy="fixed-v2",
                     chunk_size=600,
                     chunk_overlap=100,
                 ),

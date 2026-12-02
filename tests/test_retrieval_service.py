@@ -96,7 +96,7 @@ def _kb_version(kb_version: str, chunk_count: int) -> KBVersion:
         chunk_count=chunk_count,
         parser_name="pypdf",
         parser_version="6.21.1",
-        chunk_strategy="fixed-v1",
+        chunk_strategy="fixed-v2",
         chunk_size=1200,
         chunk_overlap=150,
     )

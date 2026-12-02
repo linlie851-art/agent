@@ -5,7 +5,8 @@
 
 设计要点：
 - 幂等：``chunk_id`` / ``paper_id`` 确定性派生，重复入库走 upsert，不产生重复行；
-- 隔离：chunk 以 ``(kb_version, chunk_index)`` 为主键，不同参数的知识库版本互不覆盖；
+- 隔离：chunk 以 ``(kb_version, chunk_id)`` 为主键，不同参数的知识库版本互不覆盖；
+  ``chunk_index`` 是**按论文**从 0 编号的，不能作为主键的一部分（多篇会互相覆盖）；
 - 零依赖：只用标准库 ``sqlite3``；schema 由代码创建，不依赖外部迁移工具。
 """
 
@@ -57,8 +58,11 @@ CREATE TABLE IF NOT EXISTS chunks (
     char_end           INTEGER NOT NULL,
     token_count        INTEGER,
     source_file_sha256 TEXT NOT NULL,
-    PRIMARY KEY (kb_version, chunk_index)
+    PRIMARY KEY (kb_version, chunk_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_chunks_kb_paper_index
+    ON chunks(kb_version, paper_id, chunk_index);
 """
 
 
@@ -72,8 +76,28 @@ class KBStore:
     def __init__(self, db_path: Path | str) -> None:
         self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
+        self._migrate_legacy_chunks()
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+
+    def _migrate_legacy_chunks(self) -> None:
+        """把旧主键 ``(kb_version, chunk_index)`` 的 ``chunks`` 表改名留档。
+
+        旧主键只允许"一个版本一篇论文"：``chunk_index`` 是按论文从 0 编号的，
+        多篇灌进同一版本时后面的论文会覆盖前面的行（实库曾 211 → 91 行）。
+        chunk 完全可由 PDF 重算，所以不尝试搬运数据，改名 ``chunks_legacy_v1``
+        留给人核对，新表由 ``_SCHEMA`` 建好后重新入库即可。
+        """
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks'"
+        ).fetchone()
+        if row is None or row["sql"] is None:
+            return
+        if "PRIMARY KEY (kb_version, chunk_index)" not in row["sql"]:
+            return
+        with self._conn:
+            self._conn.execute("DROP INDEX IF EXISTS idx_chunks_kb_paper_index")
+            self._conn.execute("ALTER TABLE chunks RENAME TO chunks_legacy_v1")
 
     def close(self) -> None:
         self._conn.close()
@@ -165,7 +189,7 @@ class KBStore:
         chunks = [
             self._row_to_chunk(r)
             for r in self._conn.execute(
-                "SELECT * FROM chunks WHERE kb_version = ? ORDER BY chunk_index",
+                "SELECT * FROM chunks WHERE kb_version = ? ORDER BY paper_id, chunk_index",
                 (kb_version,),
             )
         ]

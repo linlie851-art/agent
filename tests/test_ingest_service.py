@@ -79,7 +79,7 @@ class TestSuccess:
         assert paper.chunk_count > 0
         assert result.kb_version.paper_count == 1
         assert result.kb_version.chunk_count == paper.chunk_count
-        assert result.kb_version.chunk_strategy == "fixed-v1"
+        assert result.kb_version.chunk_strategy == "fixed-v2"
         assert result.kb_version.chunk_size == 200
         assert result.kb_version.chunk_overlap == 50
 

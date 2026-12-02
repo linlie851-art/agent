@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from factories import KB_VERSION, make_chunk
 
 from paper_evidence_qa.ingest.models import IngestOptions, IngestRequest
 from paper_evidence_qa.ingest.pypdf_parser import PypdfParser
@@ -36,7 +37,7 @@ class TestSaveAndLoad:
 
         kb, chunks = store.load_kb(result.kb_version.kb_version)
         assert kb.kb_version == result.kb_version.kb_version
-        assert kb.chunk_strategy == "fixed-v1"
+        assert kb.chunk_strategy == "fixed-v2"
         assert kb.chunk_size == 600
         assert len(chunks) == len(result.chunks)
         for saved, expected in zip(chunks, result.chunks, strict=True):
@@ -189,3 +190,111 @@ class TestEmbeddingModelBinding:
 
         with pytest.raises(ValueError):
             store.set_embedding_model(version, "   ")
+
+
+class TestMultiPaperVersion:
+    """回归：一个版本放多篇论文时，chunk 不得因 ``chunk_index`` 重号而互相覆盖。
+
+    原缺陷（2026-12-02 实库发现）：``chunks`` 主键曾是 ``(kb_version, chunk_index)``，
+    而 ``chunk_index`` 是**按论文**从 0 开始编号的。4 篇论文灌进同一版本时
+    211 个 chunk 只剩 91 行——后面论文的 index 0..N 直接覆盖了前面论文的行，
+    向量表却存了 211 条，造成 120 个孤儿向量。
+    """
+
+    def _store_with(self, tmp_path: Path, chunks: list):  # noqa: ANN001
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from paper_evidence_qa.schemas.domain import KBVersion
+
+        store = KBStore(tmp_path / "kb.sqlite3")
+        kb = KBVersion(
+            kb_version=KB_VERSION,
+            built_at=datetime(2026, 1, 1, tzinfo=UTC),
+            paper_count=2,
+            chunk_count=len(chunks),
+            parser_name="fake",
+            parser_version="0",
+            chunk_strategy="fixed-v2",
+            chunk_size=100,
+            chunk_overlap=10,
+        )
+        store.save_ingest(SimpleNamespace(kb_version=kb, papers=[], chunks=chunks))
+        return store
+
+    def test_same_chunk_index_across_papers_both_persist(self, tmp_path: Path) -> None:
+        chunks = [
+            make_chunk(
+                chunk_id="chk_0000000000000001",
+                paper_id="ppr_0000000000000001",
+                chunk_index=0,
+                char_start=0,
+                char_end=4,
+                text="A0",
+            ),
+            make_chunk(
+                chunk_id="chk_0000000000000002",
+                paper_id="ppr_0000000000000002",
+                chunk_index=0,
+                char_start=0,
+                char_end=4,
+                text="B0",
+            ),
+            make_chunk(
+                chunk_id="chk_0000000000000003",
+                paper_id="ppr_0000000000000001",
+                chunk_index=1,
+                char_start=4,
+                char_end=8,
+                text="A1",
+            ),
+        ]
+        store = self._store_with(tmp_path, chunks)
+
+        _, loaded = store.load_kb(KB_VERSION)
+
+        assert len(loaded) == 3, "两篇论文的 index 0 必须各占一行"
+        assert {c.paper_id for c in loaded} == {
+            "ppr_0000000000000001",
+            "ppr_0000000000000002",
+        }
+        assert {c.text for c in loaded} == {"A0", "A1", "B0"}
+
+    def test_legacy_single_paper_schema_is_migrated(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        db = tmp_path / "old.sqlite3"
+        conn = sqlite3.connect(str(db))
+        conn.executescript(
+            """
+            CREATE TABLE chunks (
+                kb_version TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                chunk_id TEXT NOT NULL,
+                paper_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                page_from INTEGER,
+                page_to INTEGER,
+                char_start INTEGER NOT NULL,
+                char_end INTEGER NOT NULL,
+                token_count INTEGER,
+                source_file_sha256 TEXT NOT NULL,
+                PRIMARY KEY (kb_version, chunk_index)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO chunks VALUES ('kb_x',0,'chk_1','ppr_1','t',1,1,0,1,NULL,'a'*64)"
+        )
+        conn.commit()
+        conn.close()
+
+        store = KBStore(db)
+        ddl = store._conn.execute(  # noqa: SLF001
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks'"
+        ).fetchone()["sql"]
+        assert "PRIMARY KEY (kb_version, chunk_id)" in ddl, "主键必须已迁移"
+        kept = store._conn.execute(  # noqa: SLF001
+            "SELECT COUNT(*) n FROM chunks_legacy_v1"
+        ).fetchone()["n"]
+        assert kept == 1, "旧表改名留档，不删数据"

@@ -95,6 +95,54 @@ class TestPageMapping:
         assert len(ends) == len(set(ends)), "chunk 结束偏移不得重复"
 
 
+class TestNoContainedChunks:
+    """回归：页边界紧跟 overlap 时不得切出"被下一块完整包含"的碎块。
+
+    原缺陷（2026-12-02 实库发现，11/42 块命中）：页边界落在 ``start + overlap`` 之后
+    仅 1 个字符处时，``\n\n`` 因 ``cut > overlap`` 不成立被跳过，回退到 ``\n`` 命中
+    第二个换行，切点变成 ``overlap + 1``，产出一个 150 字碎块；下一块又从
+    ``end - overlap`` 起算，只比碎块起点晚 1 个字符，于是整块重复。
+    """
+
+    def test_page_boundary_right_after_overlap_does_not_duplicate(self) -> None:
+        # 页 1 恰好 201 字符：首块 [0,200) 后 start=150，页边界落在 start+51
+        doc = _make_doc(["x" * 201, "y" * 400])
+        chunks = chunk_document(doc, IngestOptions(chunk_size=200, chunk_overlap=50))
+
+        for prev, nxt in zip(chunks, chunks[1:]):
+            assert nxt.char_start > prev.char_start + 1, (
+                f"块 {prev.char_start}-{prev.char_end} 被下一块"
+                f"（起点 {nxt.char_start}）完整包含，属重复内容"
+            )
+
+    def test_awkward_page_lengths_produce_no_containment(self) -> None:
+        page_lengths = [1203, 517, 999, 1500, 87, 640]
+        doc = _make_doc([f"p{i}" * (n // 2) for i, n in enumerate(page_lengths)])
+        chunks = chunk_document(doc, IngestOptions(chunk_size=1200, chunk_overlap=150))
+
+        for prev, nxt in zip(chunks, chunks[1:]):
+            assert nxt.char_start - prev.char_start > 1
+
+    def test_non_last_chunks_reach_min_length(self) -> None:
+        # 除末块外，每块至少 chunk_size // 2——否则"切点"其实没起作用，只是碎片
+        doc = _make_doc(["x" * 201, "y" * 400, "z" * 300])
+        chunks = chunk_document(doc, IngestOptions(chunk_size=200, chunk_overlap=50))
+
+        for chunk in chunks[:-1]:
+            assert len(chunk.text) >= 100, (
+                f"块 {chunk.char_start}-{chunk.char_end} 只有 {len(chunk.text)} 字，"
+                "低于 chunk_size 的一半，属页边界噪声切点"
+            )
+
+    def test_page_boundary_earlier_than_min_length_is_ignored(self) -> None:
+        # 页 1 只有 60 字（短于最小块长）：不应在 60 处断块，应继续吃进下一页
+        doc = _make_doc(["z" * 60, "w" * 800])
+        chunks = chunk_document(doc, IngestOptions(chunk_size=200, chunk_overlap=50))
+
+        assert chunks[0].char_end != 60
+        assert len(chunks[0].text) >= 100
+
+
 class TestFailure:
     def test_blank_document_raises_parse_failed(self) -> None:
         doc = _make_doc(["   ", ""])
