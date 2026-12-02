@@ -126,6 +126,24 @@ class KBStore:
                     ),
                 )
 
+    def set_embedding_model(self, kb_version: str, model_name: str) -> None:
+        """回填 ``KBVersion.embedding_model``：这一版里的向量是哪个模型建的。
+
+        M5 建库时手里还没有向量，这个字段只能留空；M6 建索完成后由调用方回填。
+        以最新一次为准——同一版本换模型重跑时，版本表记录的是当前向量的实际来源。
+        行不存在就报错：向一个不存在的版本写向量的记录，本身就是该暴露的错误。
+        """
+        name = (model_name or "").strip()
+        if not name:
+            raise ValueError("model_name 不能为空")
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE kb_versions SET embedding_model = ? WHERE kb_version = ?",
+                (name, kb_version),
+            )
+        if cursor.rowcount == 0:
+            raise KeyError(f"知识库版本不存在：{kb_version}")
+
     # ---------- 读取 ----------
 
     def load_kb(self, kb_version: str) -> tuple[KBVersion, list[Chunk]]:

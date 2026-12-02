@@ -91,3 +91,68 @@ class TestSaveAndLoad:
         store = KBStore(tmp_path / "kb.sqlite3")
         with pytest.raises(KeyError):
             store.load_kb("kb_does_not_exist")
+
+
+class TestEmbeddingModelBinding:
+    """``KBVersion.embedding_model`` 是 M1 契约给 M6 预留的位子。
+
+    M5 建库时无从填写，M6 建完向量必须回填——否则版本表对"这版向量是谁建的"
+    这件事保持沉默，同一份库换模型重跑就再也说不清结果出自哪个模型。
+    """
+
+    def test_ingest_leaves_embedding_model_unset(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+
+        kb, _ = store.load_kb(result.kb_version.kb_version)
+        assert kb.embedding_model is None, "M5 只管切块，不认向量模型"
+
+    def test_set_embedding_model_persists(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        version = result.kb_version.kb_version
+
+        store.set_embedding_model(version, "bge-m3")
+
+        kb, _ = store.load_kb(version)
+        assert kb.embedding_model == "bge-m3"
+
+    def test_set_embedding_model_overwrites_previous(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        version = result.kb_version.kb_version
+
+        store.set_embedding_model(version, "bge-m3")
+        store.set_embedding_model(version, "bge-large-zh-v1.5")
+
+        kb, _ = store.load_kb(version)
+        assert kb.embedding_model == "bge-large-zh-v1.5", "字段记录最近一次建索所用模型"
+
+    def test_set_embedding_model_does_not_touch_chunks(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        version = result.kb_version.kb_version
+
+        _, before = store.load_kb(version)
+        store.set_embedding_model(version, "bge-m3")
+        _, after = store.load_kb(version)
+
+        assert [c.model_dump() for c in before] == [c.model_dump() for c in after]
+
+    def test_set_embedding_model_missing_version_raises(self, tmp_path: Path) -> None:
+        store = KBStore(tmp_path / "kb.sqlite3")
+        with pytest.raises(KeyError):
+            store.set_embedding_model("kb_does_not_exist", "bge-m3")
+
+    def test_set_embedding_model_rejects_blank(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        version = result.kb_version.kb_version
+
+        with pytest.raises(ValueError):
+            store.set_embedding_model(version, "   ")

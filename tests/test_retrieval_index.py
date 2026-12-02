@@ -9,9 +9,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from types import SimpleNamespace
+
 from factories import make_chunk
 from paper_evidence_qa.retrieval.embedder import l2_normalize
 from paper_evidence_qa.retrieval.index import IndexReport, index_chunks
+from paper_evidence_qa.schemas.domain import KBVersion
+from paper_evidence_qa.storage.kb_store import KBStore
 from paper_evidence_qa.storage.vector_store import VectorStore
 
 KB = "kb_20261202_001"
@@ -117,3 +121,55 @@ def test_report_records_model_and_batch_size(tmp_path):
     report = index_chunks(store, _FakeEmbedder(), _chunks(5), batch_size=4)
     assert report.embedded == 5
     assert report.model_name == "fake-4d"
+
+
+class TestEmbeddingModelBinding:
+    """建索完成必须把模型名写回 ``kb_versions``，否则版本表说不清向量的出处。"""
+
+    @staticmethod
+    def _kb_store(tmp_path) -> KBStore:
+        """只造一行 kb_versions，论文/chunk 由 ``VectorStore`` 那边单独写。"""
+        store = KBStore(tmp_path / "kb.db")
+        store.save_ingest(
+            SimpleNamespace(
+                kb_version=KBVersion(
+                    kb_version=KB,
+                    built_at="2026-12-02T00:00:00+00:00",
+                    paper_count=1,
+                    chunk_count=3,
+                    parser_name="pypdf",
+                    parser_version="6.21.1",
+                    chunk_strategy="fixed-v1",
+                    chunk_size=600,
+                    chunk_overlap=100,
+                ),
+                papers=[],
+                chunks=[],
+            )
+        )
+        return store
+
+    def test_binds_model_name_to_kb_version(self, tmp_path):
+        kb_store = self._kb_store(tmp_path)
+        index_chunks(
+            VectorStore(tmp_path / "kb.db"), _FakeEmbedder(), _chunks(3), kb_store=kb_store
+        )
+
+        kb, _ = kb_store.load_kb(KB)
+        assert kb.embedding_model == "fake-4d"
+
+    def test_binds_even_when_nothing_to_embed(self, tmp_path):
+        kb_store = self._kb_store(tmp_path)
+        vector_store = VectorStore(tmp_path / "kb.db")
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(3), kb_store=kb_store)
+        kb_store.set_embedding_model(KB, "stale-model")
+
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(3), kb_store=kb_store)
+
+        kb, _ = kb_store.load_kb(KB)
+        assert kb.embedding_model == "fake-4d", "二次建索即使 0 编码也要纠正版本表"
+
+    def test_without_kb_store_is_still_supported(self, tmp_path):
+        store = VectorStore(tmp_path / "kb.db")
+        report = index_chunks(store, _FakeEmbedder(), _chunks(3))
+        assert report.embedded == 3

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Sequence
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查用
     from paper_evidence_qa.retrieval.embedder import Embedder
     from paper_evidence_qa.schemas import Chunk
+    from paper_evidence_qa.storage.kb_store import KBStore
     from paper_evidence_qa.storage.vector_store import VectorStore
 
 
@@ -40,8 +41,13 @@ def index_chunks(
     chunks: Sequence["Chunk"],
     *,
     batch_size: int = 8,
+    kb_store: "KBStore | None" = None,
 ) -> IndexReport:
-    """把 ``chunks`` 里缺向量的部分补齐。已有向量的块不重复编码。"""
+    """把 ``chunks`` 里缺向量的部分补齐。已有向量的块不重复编码。
+
+    传入 ``kb_store`` 时顺带回填 ``KBVersion.embedding_model``——向量与"哪个模型产的"
+    必须同时落库。两者分开写，迟早出现"库里有向量、版本表说没模型"的库。
+    """
     items = list(chunks)
     if not items:
         raise ValueError("没有 chunk 可索引")
@@ -62,6 +68,9 @@ def index_chunks(
             [by_id[chunk_id].text for chunk_id in pending], batch_size=batch_size
         )
         store.save_vectors(kb_version, pending, vectors, model_name=embedder.model_name)
+
+    if kb_store is not None:
+        kb_store.set_embedding_model(kb_version, embedder.model_name)
 
     return IndexReport(
         kb_version=kb_version,
