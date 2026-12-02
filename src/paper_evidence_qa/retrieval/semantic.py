@@ -58,6 +58,39 @@ class Hit:
     """每一路给出的原始名次。诊断用：某条结果一路第 1、另一路第 40，
     与两路都第 3，RRF 分数可能相近，但成因完全不同。"""
 
+    title: str | None = None
+    """论文标题，供 M8 拼引用（``[1] Active Retrieval Augmented Generation, p.3``）。
+
+    默认 ``None`` 而不是空串：库里查不到身份记录与"论文确实没有标题"是两回事，
+    下游据此决定是显示"未知标题"还是干脆省略。
+    """
+    authors: tuple[str, ...] = ()
+    year: int | None = None
+
+    @property
+    def citation_label(self) -> str:
+        """一行可读的出处，缺什么就少写什么。
+
+        ``Pipitone 等 (2024), p.3`` → ``(2024), p.3`` → ``p.3`` → ``ppr_xxx``。
+        每一步退化都是真实存在的：4 篇历史论文里只有 1 篇能刮到作者。
+        """
+        parts: list[str] = []
+        if self.authors:
+            first = self.authors[0]
+            parts.append(f"{first} 等" if len(self.authors) > 1 else first)
+        else:
+            parts.append(self.title or self.paper_id)
+        if self.year is not None:
+            parts.append(f"({self.year})")
+        if self.page_from is not None:
+            pages = (
+                f"p.{self.page_from}"
+                if self.page_to in (None, self.page_from)
+                else f"pp.{self.page_from}-{self.page_to}"
+            )
+            parts.append(pages)
+        return " ".join(parts)
+
 
 class SemanticIndex:
     """一个版本的向量快照：加载一次，反复查询。

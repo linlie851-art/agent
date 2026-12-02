@@ -26,6 +26,7 @@ from paper_evidence_qa.retrieval.service import (
 )
 from paper_evidence_qa.schemas.domain import KBVersion
 from paper_evidence_qa.storage.kb_store import KBStore
+from paper_evidence_qa.storage.identity_store import PaperMetadata
 from paper_evidence_qa.storage.vector_store import VectorStore
 
 KB = "kb_20261202_001"
@@ -304,3 +305,121 @@ class TestIdentity:
 
         with pytest.raises(ValueError, match="bge-m3"):
             Retriever(kb_store, vec_store, KB, embedder=_embedder())
+
+
+# ---------------------------------------------------------------- 命中带元数据
+
+PAPER = "ppr_0000000000000001"
+
+
+class _FakeMetadataStore:
+    """只实现 ``load_metadata``，验证召回层对元数据源只做结构化约定。"""
+
+    def __init__(self, table: dict[str, PaperMetadata]) -> None:
+        self._table = table
+        self.calls = 0
+        self.requested: list[list[str]] = []
+
+    def load_metadata(self, paper_ids):  # noqa: ANN001, ANN202
+        self.calls += 1
+        self.requested.append(list(paper_ids))
+        return {pid: self._table[pid] for pid in paper_ids if pid in self._table}
+
+
+class TestHitMetadata:
+    def test_title_is_none_without_metadata_store(self, tmp_path) -> None:
+        """不传元数据源时行为与 M6 完全一致——老调用方一行都不用改。"""
+        kb_store, vec_store = _build(tmp_path)
+        retriever = Retriever(
+            kb_store, vec_store, KB, embedder=_FakeEmbedder({QUERY: QUERY_VEC}), model_name=MODEL
+        )
+
+        hits = retriever.retrieve(QUERY, mode=MODE_SEMANTIC, k=4)
+
+        assert hits
+        assert all(hit.title is None for hit in hits)
+        assert all(hit.authors == () for hit in hits)
+
+    def test_hits_carry_title_when_store_provided(self, tmp_path) -> None:
+        kb_store, vec_store = _build(tmp_path)
+        meta = _FakeMetadataStore(
+            {
+                PAPER: PaperMetadata(
+                    paper_id=PAPER,
+                    title="Active Retrieval Augmented Generation",
+                    authors=("Zhengbao Jiang", "Frank F. Xu"),
+                    year=2023,
+                )
+            }
+        )
+        retriever = Retriever(
+            kb_store,
+            vec_store,
+            KB,
+            embedder=_FakeEmbedder({QUERY: QUERY_VEC}),
+            model_name=MODEL,
+            metadata_store=meta,
+        )
+
+        hits = retriever.retrieve(QUERY, mode=MODE_SEMANTIC, k=4)
+
+        assert hits[0].title == "Active Retrieval Augmented Generation"
+        assert hits[0].authors == ("Zhengbao Jiang", "Frank F. Xu")
+        assert hits[0].year == 2023
+
+    def test_metadata_is_fetched_once_per_query(self, tmp_path) -> None:
+        """一条结果查一次库会变成 N 次查询；跑批时这是主要开销。
+
+        这 4 个块同属一篇论文，去重后只该传 1 个 ``paper_id``——
+        既省了 SQL 参数，也避免同一篇被读四遍。
+        """
+        kb_store, vec_store = _build(tmp_path)
+        meta = _FakeMetadataStore({PAPER: PaperMetadata(paper_id=PAPER, title="标题")})
+        retriever = Retriever(
+            kb_store,
+            vec_store,
+            KB,
+            embedder=_FakeEmbedder({QUERY: QUERY_VEC}),
+            model_name=MODEL,
+            metadata_store=meta,
+        )
+
+        retriever.retrieve(QUERY, mode=MODE_SEMANTIC, k=4)
+
+        assert meta.calls == 1
+        assert meta.requested[0] == [PAPER]
+
+    def test_unknown_paper_keeps_empty_metadata(self, tmp_path) -> None:
+        """库里没有身份记录不该让召回失败——降级成无标题即可。"""
+        kb_store, vec_store = _build(tmp_path)
+        meta = _FakeMetadataStore({})
+        retriever = Retriever(
+            kb_store,
+            vec_store,
+            KB,
+            embedder=_FakeEmbedder({QUERY: QUERY_VEC}),
+            model_name=MODEL,
+            metadata_store=meta,
+        )
+
+        hits = retriever.retrieve(QUERY, mode=MODE_SEMANTIC, k=4)
+
+        assert len(hits) == 4
+        assert all(hit.title is None for hit in hits)
+
+    def test_hybrid_mode_also_carries_metadata(self, tmp_path) -> None:
+        kb_store, vec_store = _build(tmp_path)
+        meta = _FakeMetadataStore({PAPER: PaperMetadata(paper_id=PAPER, title="标题")})
+        retriever = Retriever(
+            kb_store,
+            vec_store,
+            KB,
+            embedder=_FakeEmbedder({QUERY: QUERY_VEC}),
+            model_name=MODEL,
+            metadata_store=meta,
+        )
+
+        hits = retriever.retrieve(QUERY, mode=MODE_HYBRID, k=3)
+
+        assert hits
+        assert all(hit.title == "标题" for hit in hits)

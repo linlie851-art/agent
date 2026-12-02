@@ -287,10 +287,12 @@ def _show_retrieval(args: argparse.Namespace, kb) -> int:  # noqa: ANN001
     所以同版本重跑这一步几乎不耗时。
     """
     from paper_evidence_qa.retrieval import BGEM3Embedder, Retriever, index_chunks
+    from paper_evidence_qa.storage.identity_store import IdentityStore
     from paper_evidence_qa.storage.kb_store import KBStore
     from paper_evidence_qa.storage.vector_store import VectorStore
 
     store, vector_store = KBStore(args.db), VectorStore(args.db)
+    identity = IdentityStore(args.db)
     try:
         _, chunks = store.load_kb(kb.kb_version)
         embedder = BGEM3Embedder()
@@ -298,10 +300,15 @@ def _show_retrieval(args: argparse.Namespace, kb) -> int:  # noqa: ANN001
         state = "全部已有向量，跳过编码" if report.is_noop else f"新编码 {report.embedded} 块"
         print(f"[向量] {kb.kb_version} 共 {report.total} 块，{state}（模型 {report.model_name}）")
 
-        hits = Retriever(store, vector_store, kb.kb_version, embedder=embedder).retrieve(
-            args.ask, mode=args.mode, k=args.k
-        )
+        hits = Retriever(
+            store,
+            vector_store,
+            kb.kb_version,
+            embedder=embedder,
+            metadata_store=identity,
+        ).retrieve(args.ask, mode=args.mode, k=args.k)
     finally:
+        identity.close()
         vector_store.close()
         store.close()
 
@@ -310,10 +317,10 @@ def _show_retrieval(args: argparse.Namespace, kb) -> int:  # noqa: ANN001
         return 1
     print(f"[召回] mode={args.mode} k={args.k} 查询「{args.ask}」")
     for hit in hits:
-        page = f"p.{hit.page_from}" if hit.page_from is not None else "p.?"
         routes = "+".join(hit.routes) or "-"
-        body = " ".join(hit.text.split())[:80]
-        print(f"  {hit.rank}. {hit.score:.4f}  {page}  chunk {hit.chunk_index:>3}  [{routes}]  {body}")
+        body = " ".join(hit.text.split())[:70]
+        print(f"  {hit.rank}. {hit.score:.4f}  {hit.citation_label}")
+        print(f"      chunk {hit.chunk_index:>3}  [{routes}]  {body}")
     return 0
 
 
