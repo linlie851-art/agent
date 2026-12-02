@@ -49,6 +49,14 @@ class Hit:
     page_from: int | None
     page_to: int | None
     text: str
+    routes: tuple[str, ...] = ()
+    """这条命中来自哪几路召回（``semantic`` / ``bm25``）。融合后可能有两路。
+
+    留成默认空元组，是为了让 M6-2 的既有调用方（只关心排序与原文）不必改一行。
+    """
+    route_ranks: tuple[tuple[str, int], ...] = ()
+    """每一路给出的原始名次。诊断用：某条结果一路第 1、另一路第 40，
+    与两路都第 3，RRF 分数可能相近，但成因完全不同。"""
 
 
 class SemanticIndex:
@@ -168,6 +176,8 @@ def semantic_search(
                 page_from=page_from,
                 page_to=page_to,
                 text=chunk.text,
+                routes=("semantic",),
+                route_ranks=(("semantic", len(hits) + 1),),
             )
         )
     return hits

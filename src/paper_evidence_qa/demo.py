@@ -96,7 +96,7 @@ def _representative_paper_id(family: VersionGroup) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="M2 检索 -> M4 去重与身份对齐 -> M3 下载 -> M5 入库 串联演示"
+        description="M2 检索 -> M4 去重与身份对齐 -> M3 下载 -> M5 入库 -> M6 召回 串联演示"
     )
     parser.add_argument("question", help="研究问题（作为 M2 检索词）")
     parser.add_argument(
@@ -107,6 +107,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--save-dir", type=Path, default=Path("data/files"), help="PDF 保存目录")
     parser.add_argument("--mailto", default=DEFAULT_MAILTO, help="礼貌代理邮箱（M2 上游限流用）")
+    parser.add_argument(
+        "--ask",
+        default=None,
+        help="入库后立刻用这句话做一次召回（需要 --db；会先给本版建向量，CPU 上约 0.5s/块）",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("semantic", "hybrid"),
+        default="semantic",
+        help="召回模式：semantic=纯向量，hybrid=BGE-M3 + BM25 经 RRF 融合",
+    )
+    parser.add_argument("--k", type=int, default=5, help="召回条数")
     args = parser.parse_args(argv)
 
     # 身份索引要在下载前读（retrieval 结果一出来就得比对），所以连接开在流程最外层，
@@ -259,6 +271,49 @@ def _run(args: argparse.Namespace, identity_store) -> int:  # noqa: ANN001 — �
             )
             print(f"[落库] 身份索引 -> {len(papers)} 条；版本族 -> {len(families)} 个")
 
+    if args.ask is not None:
+        if args.db is None:
+            print("--ask 需要 --db：召回读的是落库后的知识库", file=sys.stderr)
+            return 2
+        return _show_retrieval(args, kb)
+
+    return 0
+
+
+def _show_retrieval(args: argparse.Namespace, kb) -> int:  # noqa: ANN001
+    """给刚入库的这一版建向量并跑一次召回，打印带页码与分数的命中。
+
+    走的是 ``index_chunks`` 的增量语义：库里已有向量的块不会再编码，
+    所以同版本重跑这一步几乎不耗时。
+    """
+    from paper_evidence_qa.retrieval import BGEM3Embedder, Retriever, index_chunks
+    from paper_evidence_qa.storage.kb_store import KBStore
+    from paper_evidence_qa.storage.vector_store import VectorStore
+
+    store, vector_store = KBStore(args.db), VectorStore(args.db)
+    try:
+        _, chunks = store.load_kb(kb.kb_version)
+        embedder = BGEM3Embedder()
+        report = index_chunks(vector_store, embedder, chunks, kb_store=store)
+        state = "全部已有向量，跳过编码" if report.is_noop else f"新编码 {report.embedded} 块"
+        print(f"[向量] {kb.kb_version} 共 {report.total} 块，{state}（模型 {report.model_name}）")
+
+        hits = Retriever(store, vector_store, kb.kb_version, embedder=embedder).retrieve(
+            args.ask, mode=args.mode, k=args.k
+        )
+    finally:
+        vector_store.close()
+        store.close()
+
+    if not hits:
+        print(f"[召回] mode={args.mode} 没有命中", file=sys.stderr)
+        return 1
+    print(f"[召回] mode={args.mode} k={args.k} 查询「{args.ask}」")
+    for hit in hits:
+        page = f"p.{hit.page_from}" if hit.page_from is not None else "p.?"
+        routes = "+".join(hit.routes) or "-"
+        body = " ".join(hit.text.split())[:80]
+        print(f"  {hit.rank}. {hit.score:.4f}  {page}  chunk {hit.chunk_index:>3}  [{routes}]  {body}")
     return 0
 
 

@@ -147,25 +147,21 @@ class KBStore:
 
     # ---------- 读取 ----------
 
-    def load_kb(self, kb_version: str) -> tuple[KBVersion, list[Chunk]]:
+    def get_kb_version(self, kb_version: str) -> KBVersion:
+        """只读版本表一行——不加载任何 chunk。
+
+        召回入口要在开工前确认"这一版存在"，但不需要它的正文；
+        为了一个存在性检查去读 2.6k 块文本是纯浪费。
+        """
         row = self._conn.execute(
             "SELECT * FROM kb_versions WHERE kb_version = ?", (kb_version,)
         ).fetchone()
         if row is None:
             raise KeyError(f"知识库版本不存在：{kb_version}")
-        kb = KBVersion(
-            kb_version=row["kb_version"],
-            built_at=row["built_at"],
-            paper_count=row["paper_count"],
-            chunk_count=row["chunk_count"],
-            parser_name=row["parser_name"],
-            parser_version=row["parser_version"],
-            chunk_strategy=row["chunk_strategy"],
-            chunk_size=row["chunk_size"],
-            chunk_overlap=row["chunk_overlap"],
-            embedding_model=row["embedding_model"],
-            notes=row["notes"],
-        )
+        return self._row_to_kb(row)
+
+    def load_kb(self, kb_version: str) -> tuple[KBVersion, list[Chunk]]:
+        kb = self.get_kb_version(kb_version)
         chunks = [
             self._row_to_chunk(r)
             for r in self._conn.execute(
@@ -220,6 +216,22 @@ class KBStore:
         if isinstance(locator, dict):
             return locator.get("page_from"), locator.get("page_to")
         return getattr(locator, "page_from", None), getattr(locator, "page_to", None)
+
+    @staticmethod
+    def _row_to_kb(row: sqlite3.Row) -> KBVersion:
+        return KBVersion(
+            kb_version=row["kb_version"],
+            built_at=row["built_at"],
+            paper_count=row["paper_count"],
+            chunk_count=row["chunk_count"],
+            parser_name=row["parser_name"],
+            parser_version=row["parser_version"],
+            chunk_strategy=row["chunk_strategy"],
+            chunk_size=row["chunk_size"],
+            chunk_overlap=row["chunk_overlap"],
+            embedding_model=row["embedding_model"],
+            notes=row["notes"],
+        )
 
     @staticmethod
     def _row_to_chunk(row: sqlite3.Row) -> Chunk:
