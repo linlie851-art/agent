@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -173,6 +174,23 @@ class KBStore:
             )
         ]
         return kb, chunks
+
+    def get_chunks(self, kb_version: str, chunk_ids: Sequence[str]) -> list[Chunk]:
+        """按给定顺序取块，缺的跳过。
+
+        召回只取命中的那几块，不整版全读——200 个问题 × 每次重读上千行文本，
+        跑批会被 IO 拖成龟速。顺序必须保持调用方给的（它决定了 top-k 的先后）。
+        """
+        requested = list(dict.fromkeys(chunk_ids))
+        if not requested:
+            return []
+        placeholders = ",".join("?" * len(requested))
+        rows = self._conn.execute(
+            f"SELECT * FROM chunks WHERE kb_version = ? AND chunk_id IN ({placeholders})",
+            [kb_version, *requested],
+        ).fetchall()
+        by_id = {row["chunk_id"]: row for row in rows}
+        return [self._row_to_chunk(by_id[cid]) for cid in requested if cid in by_id]
 
     def list_kb_versions(self) -> list[str]:
         return [

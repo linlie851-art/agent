@@ -93,6 +93,39 @@ class TestSaveAndLoad:
             store.load_kb("kb_does_not_exist")
 
 
+class TestGetChunks:
+    """召回只取命中的块，不整版全读——所以必须支持按 ID 批量取且保序。"""
+
+    def test_preserves_requested_order(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        ids = [chunk.chunk_id for chunk in reversed(result.chunks)]
+
+        got = store.get_chunks(result.kb_version.kb_version, ids)
+
+        assert [chunk.chunk_id for chunk in got] == ids
+        assert [chunk.model_dump() for chunk in got] == [
+            chunk.model_dump() for chunk in reversed(result.chunks)
+        ]
+
+    def test_skips_unknown_ids(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        ids = [result.chunks[0].chunk_id, "chk_ffffffffffffffff"]
+
+        got = store.get_chunks(result.kb_version.kb_version, ids)
+
+        assert [chunk.chunk_id for chunk in got] == [result.chunks[0].chunk_id]
+
+    def test_empty_request_returns_empty(self, tmp_path: Path) -> None:
+        result = _ingest(tmp_path)
+        store = KBStore(tmp_path / "kb.sqlite3")
+        store.save_ingest(result)
+        assert store.get_chunks(result.kb_version.kb_version, []) == []
+
+
 class TestEmbeddingModelBinding:
     """``KBVersion.embedding_model`` 是 M1 契约给 M6 预留的位子。
 
