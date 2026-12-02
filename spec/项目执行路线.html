@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>科研文献搜集与证据问答 Agent · 项目执行路线</title>
+<style>
+  :root{
+    --bg:#F5F6F8; --card:#FFFFFF; --line:#E4E7EB;
+    --text:#1F2328; --muted:#6B7280; --faint:#9AA1AB;
+    --accent:#185FA5; --accent-soft:#E6F1FB;
+    --done:#0F6E56; --done-soft:#E1F5EE;
+    --warn:#854F0B; --warn-soft:#FAEEDA;
+    --purple:#534AB7; --purple-soft:#EEEDFE;
+    --red:#A32D2D; --red-soft:#FCEBEB;
+    --sub:#FAFBFC;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Hiragino Sans GB",sans-serif;font-size:14px;line-height:1.65;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:940px;margin:0 auto;padding:36px 20px 90px}
+
+  header h1{font-size:23px;font-weight:600;margin:0 0 8px;letter-spacing:-0.01em}
+  header p.lead{margin:0;color:var(--muted);font-size:14px;max-width:760px}
+  .tags{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 0}
+  .tag{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent)}
+  .tag.g{background:var(--done-soft);color:var(--done)}
+  .tag.w{background:var(--warn-soft);color:var(--warn)}
+  .tag.p{background:var(--purple-soft);color:var(--purple)}
+  .tag.r{background:var(--red-soft);color:var(--red)}
+
+  .tabs{display:flex;gap:6px;margin:26px 0 0;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+  .tab{appearance:none;border:1px solid transparent;border-bottom:none;background:transparent;font-family:inherit;font-size:13px;color:var(--muted);padding:9px 15px;border-radius:10px 10px 0 0;cursor:pointer;margin-bottom:-1px;transition:all .15s ease}
+  .tab:hover{color:var(--text)}
+  .tab.on{background:var(--card);border-color:var(--line);color:var(--text);font-weight:600}
+  .pane{display:none}
+  .pane.on{display:block}
+
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-top:18px}
+  .panel-title{font-size:13px;font-weight:600;margin:0 0 12px}
+  .bar{height:10px;border-radius:999px;background:#EDEFF2;overflow:hidden}
+  .bar > i{display:block;height:100%;width:0;background:#85B7EB;border-radius:999px;transition:width .25s ease}
+  .barrow{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px}
+  .bignum{font-size:20px;font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums}
+  .bignum small{font-size:13px;font-weight:400;color:var(--muted);margin-left:4px}
+
+  .phase{background:var(--card);border:1px solid var(--line);border-radius:14px;margin-top:16px;overflow:hidden}
+  .phead{display:flex;gap:14px;align-items:flex-start;padding:18px 20px 14px}
+  .badge{flex:0 0 auto;width:54px;height:54px;border-radius:13px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:10px;font-weight:600;line-height:1.25}
+  .badge b{font-size:14px;font-weight:600;display:block}
+  .pmain{flex:1 1 auto;min-width:0}
+  .pmain h2{font-size:16px;font-weight:600;margin:0 0 4px}
+  .pmain p.goal{margin:0;color:var(--muted);font-size:13px}
+
+  .subhead{padding:12px 20px 2px;font-size:11.5px;letter-spacing:.04em;color:var(--faint);font-weight:600}
+  ul.tasks{list-style:none;margin:0;padding:0 20px}
+  ul.tasks li{border-bottom:1px dashed #EEF0F3}
+  ul.tasks li:last-child{border-bottom:none}
+  ul.tasks label{display:flex;gap:12px;align-items:flex-start;padding:11px 0;cursor:pointer}
+  ul.tasks input[type=checkbox]{width:17px;height:17px;flex:0 0 auto;margin:4px 0 0;accent-color:var(--accent);cursor:pointer}
+  .txt{flex:1 1 auto;transition:color .15s ease}
+  .ktag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:6px;margin-right:8px;vertical-align:1px;white-space:nowrap}
+  .k-fs{background:var(--accent-soft);color:var(--accent)}
+  .k-ai{background:var(--done-soft);color:var(--done)}
+  .k-eng{background:var(--warn-soft);color:var(--warn)}
+  .k-proj{background:var(--purple-soft);color:var(--purple)}
+  .k-tst{background:#E4F1F7;color:#0B5A7A}
+  .meta{flex:0 0 auto;font-size:12px;color:var(--faint);margin-left:10px;white-space:nowrap;padding-top:2px}
+  li.on .txt{color:var(--faint);text-decoration:line-through}
+  li.on .meta{opacity:.55}
+
+  .doblock{margin:14px 20px 12px;padding:14px 17px 8px;background:var(--sub);border:1px solid var(--line);border-radius:12px}
+  .dottl{margin:0;font-size:12.5px;font-weight:600;color:var(--text)}
+  .dosub{margin:3px 0 0;font-size:11.8px;color:var(--faint)}
+  ol.dolist{list-style:none;margin:12px 0 4px;padding:0;counter-reset:dostep}
+  ol.dolist > li{counter-increment:dostep;position:relative;padding:12px 0 12px 31px;border-top:1px dashed #E4E7EB}
+  ol.dolist > li:first-child{border-top:none;padding-top:6px}
+  ol.dolist > li:before{content:counter(dostep);position:absolute;left:0;top:12px;width:20px;height:20px;border-radius:50%;background:var(--accent-soft);color:var(--accent);font-size:11px;font-weight:600;display:flex;align-items:center;justify-content:center}
+  ol.dolist > li:first-child:before{top:6px}
+  .doh{font-size:13.2px;color:var(--text);line-height:1.62}
+  .doline{display:flex;gap:8px;margin-top:6px;font-size:12.3px;line-height:1.62;align-items:flex-start}
+  .dolk{flex:0 0 auto;font-size:11px;font-weight:600;border-radius:5px;padding:2px 6px;white-space:nowrap;line-height:1.35}
+  .lk-see{background:var(--done-soft);color:var(--done)}
+  .lk-if{background:var(--warn-soft);color:var(--warn)}
+  .dolv{flex:1 1 auto;min-width:0;color:var(--muted)}
+
+  .midbox{margin:12px 20px 4px;background:var(--done-soft);border:1px solid #C7E7DC;border-radius:12px;padding:14px 16px}
+  .midbox .t{font-size:12.5px;font-weight:600;color:var(--done);margin:0 0 8px}
+  .midbox p{margin:0;font-size:13.2px;color:#20463A}
+
+  .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#F3F5F7;border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:12.2px;color:#1F2328}
+  .codeblk{display:block;margin-top:8px;padding:10px 13px;white-space:pre-wrap;word-break:break-word;line-height:1.6;font-size:12.3px;background:#F3F5F7;border:1px solid var(--line);border-radius:8px}
+
+  .reuse{margin:12px 20px 4px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  .reuse .bt{font-size:12.5px;font-weight:600;margin:0;padding:10px 16px;background:var(--sub);border-bottom:1px solid var(--line);color:var(--text)}
+  table.rt{width:100%;border-collapse:collapse;font-size:12.5px}
+  table.rt th,table.rt td{padding:8px 14px;text-align:left;border-bottom:1px solid #EEF0F3}
+  table.rt th{color:var(--faint);font-weight:600;background:var(--sub)}
+  table.rt td{color:#3C4249}
+  table.rt code{font-size:11.5px}
+
+  .note{font-size:12.5px;color:var(--muted);background:var(--sub);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 20px 4px;line-height:1.65}
+  .reset-btn{position:fixed;bottom:20px;right:20px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 14px;font-size:12.5px;color:var(--muted);cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.06)}
+  .reset-btn:hover{color:var(--red);border-color:var(--red)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>科研文献搜集与证据问答 Agent · 项目执行路线</h1>
+    <p class="lead">任务标识 <span class="code">paper_evidence_qa</span> · 每天约 2 小时 · 测试先行 · 每步可勾选、含中间态。当前基线：<b>261 passed</b>。</p>
+    <div class="tags">
+      <span class="tag g">4 模块已完成</span>
+      <span class="tag w">M3 进行中</span>
+      <span class="tag">9 模块待做</span>
+      <span class="tag p">8 周冲刺</span>
+      <span class="tag r">3 个里程碑</span>
+    </div>
+  </header>
+
+  <div class="tabs" id="tabs">
+    <button class="tab on" data-pane="p-m3">当前 · M3 详细步骤</button>
+    <button class="tab" data-pane="p-done">已完成（M0/M1/M2/M5）</button>
+    <button class="tab" data-pane="p-future">后续（M4 → M11）</button>
+  </div>
+
+  <!-- ============ 总进度 ============ -->
+  <div class="panel">
+    <div class="barrow"><span class="panel-title" style="margin:0">总体进度</span><span class="bignum" id="totalNum">0<small>/ 26</small></span></div>
+    <div class="bar"><i id="totalBar"></i></div>
+  </div>
+
+  <!-- ==================== Pane: M3 ==================== -->
+  <div class="pane on" id="p-m3">
+
+    <!-- 总览 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--accent);color:#fff"><b>M3</b>下载层</div>
+        <div class="pmain">
+          <h2>开放获取全文下载与合规层</h2>
+          <p class="goal">给定 M2 检索到的论文候选，判断能否合法下载 → 能就下载 PDF → 不能就记录「为什么跳过」，全程可审计。</p>
+        </div>
+      </div>
+      <div class="reuse">
+        <p class="bt">会反复用到的现成零件（直接 import，不要重造）</p>
+        <table class="rt">
+          <tr><th>零件</th><th>位置</th><th>用途</th></tr>
+          <tr><td><code>DownloadStatus</code></td><td>schemas/domain.py</td><td>下载状态枚举（downloaded / skipped / rejected / failed）</td></tr>
+          <tr><td><code>DownloadRecord</code></td><td>schemas/domain.py</td><td>下载记录模型，字段已定好</td></tr>
+          <tr><td><code>OAStatus</code></td><td>schemas/domain.py</td><td>open / closed / unknown</td></tr>
+          <tr><td><code>ErrorCode</code></td><td>schemas/common.py</td><td>download_failed / unsupported_file_type / not_open_access…</td></tr>
+          <tr><td><code>SourceCandidate</code></td><td>sources/base.py</td><td>M2 产出，含 license、oa_status、oa_url</td></tr>
+          <tr><td><code>deterministic_id</code></td><td>ids.py</td><td>生成 dl_ 前缀的下载 ID</td></tr>
+          <tr><td><code>FakeHttpClient</code></td><td>tests/fakes.py</td><td>测试用假客户端，零网络</td></tr>
+        </table>
+      </div>
+    </div>
+
+    <!-- 第1天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--purple);color:#fff"><b>D1</b>合规</div>
+        <div class="pmain"><h2>M3-1 合规判断纯函数</h2><p class="goal">输入 OA 状态 + 许可证 + 链接 → 输出「允许 / 拒绝 + 理由」。确定性，不含 LLM。</p></div>
+      </div>
+      <div class="doblock">
+        <p class="dottl">知识点</p>
+        <p class="dosub">纯函数 · 枚举 Enum · dataclass</p>
+        <ol class="dolist">
+          <li><div class="doh">建目录与包：<span class="code">mkdir -p src/paper_evidence_qa/download</span>，新建空的 <span class="code">__init__.py</span></div></li>
+          <li><div class="doh">先写测试 <span class="code">tests/test_download_compliance.py</span>（此时跑会全红）</div></li>
+          <li><div class="doh">写实现 <span class="code">download/compliance.py</span>，让测试变绿</div></li>
+          <li><div class="doh">允许清单 + 付费墙黑名单冻结在文件顶部常量</div></li>
+        </ol>
+      </div>
+      <div class="midbox"><p class="t">本步中间态</p><p><span class="code">decide()</span> 是纯函数，约 6 个用例全绿；允许清单与黑名单冻结在顶部常量。</p></div>
+      <div class="codeblk"># 核心逻辑（v1）
+allowed = oa_status == OPEN and license in ALLOWED and oa_url exists
+# 黑名单域名（sci-hub 等）永远先拒绝</div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-1"><span class="txt"><span class="ktag k-fs">文件</span>compliance.py + 测试文件已建</span><span class="meta">6 测试</span></label></li>
+      </ul>
+    </div>
+
+    <!-- 第2天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--purple);color:#fff"><b>D2</b>下载</div>
+        <div class="pmain"><h2>M3-2 下载执行器</h2><p class="goal">真正下载，带大小上限、超时、%PDF 魔数校验、SHA256。</p></div>
+      </div>
+      <div class="doblock">
+        <p class="dottl">知识点</p>
+        <p class="dosub">HTTP 二进制下载 · %PDF 魔数 · SHA256 · 字节流 vs 文本流</p>
+        <ol class="dolist">
+          <li><div class="doh">新建 <span class="code">download/errors.py</span>（照抄 ingest/errors.py 的模式）</div></li>
+          <li><div class="doh">新建 <span class="code">download/fetcher.py</span>，写 <span class="code">Fetcher.fetch(url) → (字节, sha256)</span></div></li>
+          <li><div class="doh">先写测试，用假客户端模拟：正常 PDF / 超限 / 非 PDF / HTTP 500</div></li>
+        </ol>
+      </div>
+      <div class="midbox"><p class="t">本步中间态</p><p><span class="code">Fetcher.fetch()</span> 返回 (字节, sha256)，异常抛明确错误码，约 8~10 测试绿。</p></div>
+      <div class="note"><b>关键坑</b>：M2 的 HttpClient 是文本客户端（返回 text），下载 PDF 需要字节流（.content）。这是你第一次面对「文本流 vs 字节流」的区别。</div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-2"><span class="txt"><span class="ktag k-fs">文件</span>errors.py + fetcher.py 完成</span><span class="meta">8 测试</span></label></li>
+      </ul>
+    </div>
+
+    <!-- 第3天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--purple);color:#fff"><b>D3</b>编排</div>
+        <div class="pmain"><h2>M3-3 下载编排服务</h2><p class="goal">合规判断 → 下载 → 产出 DownloadRecord。跳过与失败要区分。</p></div>
+      </div>
+      <div class="doblock">
+        <p class="dottl">知识点</p>
+        <p class="dosub">编排 orchestration · 失败隔离 · 复用 M1 模型</p>
+        <ol class="dolist">
+          <li><div class="doh">新建 <span class="code">download/service.py</span></div></li>
+          <li><div class="doh">核心方法 <span class="code">download_candidate(candidate) → DownloadRecord</span></div></li>
+          <li><div class="doh">拒绝 → SKIPPED_NOT_OPEN_ACCESS；成功 → DOWNLOADED；失败 → FAILED</div></li>
+        </ol>
+      </div>
+      <div class="midbox"><p class="t">本步中间态</p><p>「跳过」与「失败」在类型上可区分，约 10 测试绿。</p></div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-3"><span class="txt"><span class="ktag k-fs">文件</span>service.py 完成</span><span class="meta">10 测试</span></label></li>
+      </ul>
+    </div>
+
+    <!-- 第4天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--purple);color:#fff"><b>D4</b>落库</div>
+        <div class="pmain"><h2>M3-4 下载记录落库</h2><p class="goal">新建 download_records 表，把下载结果存进 SQLite。</p></div>
+      </div>
+      <div class="doblock">
+        <p class="dottl">知识点</p>
+        <p class="dosub">SQLite 建表 SQL · 审计字段</p>
+        <ol class="dolist">
+          <li><div class="doh">扩展 <span class="code">storage/</span>，参考 kb_store.py 三表写法</div></li>
+          <li><div class="doh">字段可审计：URL、时间、大小、许可证、SHA256、本地路径</div></li>
+        </ol>
+      </div>
+      <div class="midbox"><p class="t">本步中间态</p><p>download_records 表可读写，约 5 测试绿。</p></div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-4"><span class="txt"><span class="ktag k-fs">文件</span>存储层扩展完成</span><span class="meta">5 测试</span></label></li>
+      </ul>
+    </div>
+
+    <!-- 第5天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--purple);color:#fff"><b>D5</b>CLI</div>
+        <div class="pmain"><h2>M3-5 CLI 入口</h2><p class="goal">命令行入口，演示与验收用。</p></div>
+      </div>
+      <div class="doblock">
+        <p class="dottl">知识点</p>
+        <p class="dosub">argparse · 参考 ingest/cli.py</p>
+        <ol class="dolist">
+          <li><div class="doh">新建 <span class="code">download/cli.py</span></div></li>
+        </ol>
+      </div>
+      <div class="codeblk">python -m paper_evidence_qa.download.cli &lt;url&gt; --db kb.sqlite3</div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-5"><span class="txt"><span class="ktag k-fs">文件</span>cli.py 可运行</span></label></li>
+      </ul>
+    </div>
+
+    <!-- 第6天 -->
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--done);color:#fff"><b>D6</b>验收</div>
+        <div class="pmain"><h2>三模块串联实弹演示</h2><p class="goal">M2 检索 → M3 下载 → M5 入库，真实联网跑通全链路。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m3-6a"><span class="txt"><span class="ktag k-tst">测试</span>全量 pytest 绿（约 300 条）</span></label></li>
+        <li><label><input type="checkbox" data-key="m3-6b"><span class="txt"><span class="ktag k-ai">合规</span>纯函数，拒绝理由可落记录</span></label></li>
+        <li><label><input type="checkbox" data-key="m3-6c"><span class="txt"><span class="ktag k-eng">安全</span>未授权联网零 HTTP 调用</span></label></li>
+        <li><label><input type="checkbox" data-key="m3-6d"><span class="txt"><span class="ktag k-proj">审计</span>下载记录逐字段可审计</span></label></li>
+        <li><label><input type="checkbox" data-key="m3-6e"><span class="txt"><span class="ktag k-proj">演示</span>三模块串联一键复现</span></label></li>
+        <li><label><input type="checkbox" data-key="m3-6f"><span class="txt"><span class="ktag k-fs">文档</span>契约同步进 doc/接口与字段.md（升 v0.5.0）</span></label></li>
+      </ul>
+      <div class="midbox"><p class="t">本步中间态</p><p>一条命令跑通「检索→下载→入库」，M3 完成可归档。</p></div>
+    </div>
+  </div>
+
+  <!-- ==================== Pane: 已完成 ==================== -->
+  <div class="pane" id="p-done">
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--done);color:#fff"><b>✓</b>已完成</div>
+        <div class="pmain"><h2>地基期（10-11 至 10-21）</h2><p class="goal">四个模块验收归档，累计 261 个测试。</p></div>
+      </div>
+      <ul class="tasks">
+        <li class="on"><label><input type="checkbox" data-key="m0" checked><span class="txt"><span class="ktag k-fs">M0</span>项目规范与文档体系</span><span class="meta">10-11</span></label></li>
+        <li class="on"><label><input type="checkbox" data-key="m1" checked><span class="txt"><span class="ktag k-fs">M1</span>统一数据模型与接口契约</span><span class="meta">76 测试</span></label></li>
+        <li class="on"><label><input type="checkbox" data-key="m2" checked><span class="txt"><span class="ktag k-ai">M2</span>多源在线检索适配器（4 源）</span><span class="meta">210 测试</span></label></li>
+        <li class="on"><label><input type="checkbox" data-key="m5" checked><span class="txt"><span class="ktag k-eng">M5</span>本地文献解析与分块索引</span><span class="meta">261 测试</span></label></li>
+      </ul>
+      <div class="midbox"><p class="t">现状</p><p>契约、检索、解析入库已就绪；kb.sqlite3 已能落 114 个 chunk。</p></div>
+    </div>
+  </div>
+
+  <!-- ==================== Pane: 后续 ==================== -->
+  <div class="pane" id="p-future">
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W2</b>M4</div>
+        <div class="pmain"><h2>去重与版本关系识别</h2><p class="goal">确定性合并 + 版本族，避免同一论文多版本重复计数。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m4"><span class="txt"><span class="ktag k-fs">中间态</span>四源合并为 1 条；preprint 与期刊版同族，权威版本可测</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W3</b>M6</div>
+        <div class="pmain"><h2>召回与重排 <span class="tag r" style="margin-left:6px">里程碑①</span></h2><p class="goal">BGE-M3 向量 + 混合召回，让本地库「检索得出来」。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m6"><span class="txt"><span class="ktag k-ai">中间态</span>Recall@K 可测，端到端检索打通</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W4</b>M8</div>
+        <div class="pmain"><h2>带引用的证据回答生成 <span class="tag r" style="margin-left:6px">里程碑②</span></h2><p class="goal">问题 → 带页码/章节引用的回答或明确拒答。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m8"><span class="txt"><span class="ktag k-ai">中间态</span>全链路回答打通，三种证据来源不混写</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W5</b>M9</div>
+        <div class="pmain"><h2>Agent 编排（LangGraph）</h2><p class="goal">模型动态选工具 + 停止条件 + 人工确认。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m9"><span class="txt"><span class="ktag k-eng">中间态</span>关联网/清空本地库均能独立工作</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W6</b>M7+M10</div>
+        <div class="pmain"><h2>充分性判断 + 检索记录 <span class="tag r" style="margin-left:6px">里程碑③</span></h2><p class="goal">决策开关 + 留痕审计。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m7"><span class="txt"><span class="ktag k-ai">中间态</span>证据不足触发继续检索；轨迹可审计</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W7</b>M11</div>
+        <div class="pmain"><h2>测试与评估闭环</h2><p class="goal">7 项指标 + 失败样例回归。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m11"><span class="txt"><span class="ktag k-tst">中间态</span>Recall@K、引用准确率、拒答准确率等齐备</span></label></li>
+      </ul>
+    </div>
+    <div class="phase">
+      <div class="phead">
+        <div class="badge" style="background:var(--warn);color:#fff"><b>W8</b>收尾</div>
+        <div class="pmain"><h2>演示准备与个人答辩</h2><p class="goal">可复现运行 + 随机代码解释。</p></div>
+      </div>
+      <ul class="tasks">
+        <li><label><input type="checkbox" data-key="m12"><span class="txt"><span class="ktag k-proj">中间态</span>固定命令一键复现，核心模块能张口就答</span></label></li>
+      </ul>
+    </div>
+  </div>
+
+</div>
+
+<button class="reset-btn" id="reset">重置进度</button>
+
+<script>
+(function(){
+  var KEY = 'paper_qa_route_v1';
+  var state = {};
+  try { state = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(e){ state = {}; }
+
+  var totalChecks = 26; // 静态总数，含已完成的 4 项
+
+  function save(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){} }
+
+  function countDone(){
+    var cbs = document.querySelectorAll('input[type=checkbox][data-key]');
+    var done = 0;
+    cbs.forEach(function(cb){ if(cb.checked) done++; });
+    return done;
+  }
+
+  function refresh(){
+    var done = countDone();
+    var total = totalChecks;
+    var pct = Math.round(done/total*100);
+    document.getElementById('totalNum').innerHTML = done + '<small>/ ' + total + '</small>';
+    document.getElementById('totalBar').style.width = pct + '%';
+    document.querySelectorAll('input[type=checkbox][data-key]').forEach(function(cb){
+      var li = cb.closest('li');
+      if(li){ if(cb.checked) li.classList.add('on'); else li.classList.remove('on'); }
+    });
+  }
+
+  document.querySelectorAll('input[type=checkbox][data-key]').forEach(function(cb){
+    var k = cb.getAttribute('data-key');
+    if(state[k]) cb.checked = true;
+    cb.addEventListener('change', function(){
+      if(cb.checked) state[k] = true; else delete state[k];
+      save(); refresh();
+    });
+  });
+
+  document.querySelectorAll('.tab').forEach(function(t){
+    t.addEventListener('click', function(){
+      document.querySelectorAll('.tab').forEach(function(x){ x.classList.remove('on'); });
+      document.querySelectorAll('.pane').forEach(function(x){ x.classList.remove('on'); });
+      t.classList.add('on');
+      document.getElementById(t.getAttribute('data-pane')).classList.add('on');
+    });
+  });
+
+  document.getElementById('reset').addEventListener('click', function(){
+    if(confirm('确定重置所有进度？')){ state = {}; save(); location.reload(); }
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>

@@ -165,15 +165,6 @@ class AdapterSettings(BaseSchema):
 
 
 class SourceAdapter(ABC):
-    """数据源适配器基类。
-
-    子类只实现 ``build_request`` 与 ``parse_response``。基类负责：
-
-    - 限流（按源礼仪设定最小请求间隔）
-    - 失败封装（``SourceError`` → ``error`` 字段，不让异常穿透到上层）
-    - 字段长度处理（超长截断并记告警，不静默改数据）
-    - 开放获取筛选（源支持服务端筛选就用服务端，不支持就本地筛并记告警）
-    """
 
     name: ClassVar[SourceName]
     display_name: ClassVar[str] = ""

@@ -14,6 +14,7 @@ from pydantic import Field, model_validator
 from paper_evidence_qa.schemas.common import (
     BaseSchema,
     ErrorCode,
+    PaperId,
     Sha256,
     ShortText,
 )
@@ -63,10 +64,22 @@ class IngestOptions(BaseSchema):
 
 
 class IngestRequest(BaseSchema):
-    """入库请求：本地文件路径列表 + 分块参数。"""
+    """入库请求：本地文件路径列表 + 分块参数 + 可选的外部论文标识。"""
 
     files: list[Path] = Field(min_length=1)
     options: IngestOptions = Field(default_factory=IngestOptions)
+
+    paper_ids: dict[str, PaperId] = Field(default_factory=dict)
+    """本地文件路径 → 外部派生的 ``paper_id``（M4 合并结果）。
+
+    M5 自己只能按 PDF 的 sha256 派生 ID，但"这篇论文是谁"只有检索层知道
+    （DOI / arXiv ID）。同一篇论文的两个 PDF 版本内容不同、哈希不同，
+    各自派生会让库里出现两条论文记录，所以权威 ID 应由调用方传入。
+
+    key 用 ``str(path)``；匹配时两侧都做 ``resolve()`` 归一化，容忍
+    ``data/files/x.pdf`` 与 ``E:\\...\\x.pdf`` 两种写法。
+    未命中或整体为空时退回 PDF 内容哈希派生的 ID（M5 单独使用不受影响）。
+    """
 
 
 class PaperIngestResult(BaseSchema):

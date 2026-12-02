@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>科研文献搜集与证据问答 Agent · 项目执行计划</title>
+<style>
+  :root{
+    --bg:#f7f7f5;
+    --card:#ffffff;
+    --ink:#1a1a1a;
+    --muted:#6b6b6b;
+    --line:#e5e5e0;
+    --brand:#534AB7;
+    --brand-soft:#EEEDFE;
+    --teal:#0F6E56;
+    --teal-soft:#E1F5EE;
+    --amber:#854F0B;
+    --amber-soft:#FAEEDA;
+    --red:#A32D2D;
+    --red-soft:#FCEBEB;
+    --green:#3B6D11;
+    --green-soft:#EAF3DE;
+    --blue:#185FA5;
+    --blue-soft:#E6F1FB;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg);
+    color:var(--ink);
+    line-height:1.7;
+    font-size:14px;
+  }
+  .wrap{max-width:900px;margin:0 auto;padding:24px 20px 80px;}
+
+  header.hero{
+    background:var(--card);
+    border:1px solid var(--line);
+    border-radius:16px;
+    padding:24px 28px;
+    margin-bottom:24px;
+  }
+  header.hero h1{font-size:20px;font-weight:700;margin:0 0 8px;}
+  header.hero p{margin:0;color:var(--muted);font-size:13px;}
+
+  .stat-row{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0 4px;}
+  .stat{
+    background:var(--bg);
+    border:1px solid var(--line);
+    border-radius:10px;
+    padding:12px 14px;
+  }
+  .stat .lbl{font-size:12px;color:var(--muted);}
+  .stat .num{font-size:22px;font-weight:700;margin-top:2px;}
+
+  .phase{margin-bottom:28px;}
+  .phase-title{
+    display:flex;align-items:center;gap:10px;
+    font-size:16px;font-weight:700;margin:0 0 14px;
+  }
+  .phase-dot{width:10px;height:10px;border-radius:50%;}
+
+  .card{
+    background:var(--card);
+    border:1px solid var(--line);
+    border-radius:14px;
+    padding:18px 22px;
+    margin-bottom:14px;
+  }
+  .step-head{display:flex;align-items:flex-start;gap:14px;}
+  .step-check{
+    flex:none;width:22px;height:22px;border-radius:6px;
+    border:2px solid var(--line);cursor:pointer;
+    display:flex;align-items:center;justify-content:center;
+    font-size:13px;color:#fff;margin-top:2px;
+    transition:all .15s;
+  }
+  .step-check.done{background:var(--teal);border-color:var(--teal);}
+  .step-title{font-size:15px;font-weight:700;margin:0 0 4px;}
+  .step-meta{font-size:12px;color:var(--muted);margin:0 0 10px;}
+  .badge{
+    display:inline-block;font-size:11px;padding:1px 8px;border-radius:20px;
+    font-weight:600;margin-right:6px;
+  }
+  .badge.b-todo{background:var(--amber-soft);color:var(--amber);}
+  .badge.b-done{background:var(--teal-soft);color:var(--teal);}
+  .badge.b-cur{background:var(--brand-soft);color:var(--brand);}
+
+  .block{margin:12px 0;}
+  .block h4{
+    font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;
+    color:var(--muted);margin:0 0 6px;
+  }
+  .checklist{list-style:none;padding:0;margin:0;}
+  .checklist li{
+    display:flex;gap:8px;align-items:flex-start;
+    padding:3px 0;font-size:13px;
+  }
+  .checklist input[type=checkbox]{margin-top:3px;flex:none;}
+
+  pre{
+    background:#2c2c2a;color:#e8e8e4;border-radius:8px;
+    padding:10px 14px;font-size:12.5px;overflow-x:auto;
+    font-family:"SF Mono",Consolas,monospace;line-height:1.5;
+  }
+
+  .midstate{
+    background:var(--blue-soft);border:1px solid #b5d4f4;
+    border-radius:10px;padding:12px 16px;margin:10px 0;
+  }
+  .midstate .t{font-weight:700;font-size:13px;color:var(--blue);margin-bottom:4px;}
+  .midstate .d{font-size:13px;color:#333;}
+
+  details{margin:8px 0;}
+  summary{
+    cursor:pointer;font-weight:600;font-size:13px;color:var(--brand);
+    padding:4px 0;
+  }
+
+  .progress-bar{
+    position:sticky;top:0;z-index:10;
+    background:var(--card);border-bottom:1px solid var(--line);
+    padding:10px 20px;display:flex;align-items:center;gap:14px;
+  }
+  .progress-track{flex:1;height:8px;background:var(--line);border-radius:20px;overflow:hidden;}
+  .progress-fill{height:100%;background:var(--teal);border-radius:20px;width:0;transition:width .3s;}
+  .progress-txt{font-size:13px;font-weight:700;white-space:nowrap;color:var(--teal);}
+
+  .note{font-size:12.5px;color:var(--muted);background:var(--bg);border-radius:8px;padding:10px 14px;margin:10px 0;}
+</style>
+</head>
+<body>
+<div class="progress-bar">
+  <span style="font-size:13px;font-weight:700;">总进度</span>
+  <div class="progress-track"><div class="progress-fill" id="pfill"></div></div>
+  <span class="progress-txt" id="ptxt">0%</span>
+</div>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>科研文献搜集与证据问答 Agent · 执行计划</h1>
+    <p>按天推进 · 每天约 2 小时 · 每步可勾选 · 含每个中间态。测试基线：261 passed。</p>
+    <div class="stat-row">
+      <div class="stat"><div class="lbl">已完成模块</div><div class="num">4</div></div>
+      <div class="stat"><div class="lbl">剩余模块</div><div class="num">9</div></div>
+      <div class="stat"><div class="lbl">当前测试</div><div class="num">261</div></div>
+      <div class="stat"><div class="lbl">规划周期</div><div class="num">8 周</div></div>
+    </div>
+  </header>
+
+  <div class="phase">
+    <div class="phase-title"><span class="phase-dot" style="background:var(--teal);"></span>阶段一 · 已完成的地基（回顾）</div>
+    <div class="card">
+      <p class="step-title">M0/M1/M2/M5 已验收归档</p>
+      <p class="step-meta">10-11 至 10-21 · 共 261 个测试通过</p>
+      <div class="midstate"><div class="t">当前项目状态</div><div class="d">契约层（M1）、在线检索（M2）、解析分块索引（M5）全部完成，数据库 kb.sqlite3 已能落 114 个 chunk。</div></div>
+    </div>
+  </div>
+
+  <div class="phase" id="cur">
+    <div class="phase-title"><span class="phase-dot" style="background:var(--amber);"></span>阶段二 · 当前任务 M3（约 6 天）</div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="1">✓</div>
+        <div>
+          <p class="step-title">第 1 天 · M3-1 合规判断纯函数</p>
+          <p class="step-meta"><span class="badge b-cur">当前起点</span>约 2 小时</p>
+        </div>
+      </div>
+      <div class="block">
+        <h4>做什么</h4>
+        <p style="font-size:13px;margin:0;">写一个函数：输入「OA 状态 + 许可证 + 下载链接」，输出「允许下载 / 拒绝 + 理由」。确定性规则，不含 LLM。</p>
+      </div>
+      <div class="block">
+        <h4>怎么做（照做）</h4>
+        <ol style="margin:0;padding-left:20px;font-size:13px;">
+          <li>新建文件 <code>src/paper_evidence_qa/download/compliance.py</code></li>
+          <li>先写测试 <code>tests/test_download_compliance.py</code>（此时跑会失败）</li>
+          <li>实现 compliance.py，让测试通过</li>
+          <li>允许清单（CC-BY 等）冻结在文件顶部常量</li>
+        </ol>
+      </div>
+      <details><summary>测试要覆盖哪些情况</summary>
+        <ul class="checklist" style="margin-top:6px;">
+          <li>OA 开放 + 许可证在清单 + 有链接 → 允许</li>
+          <li>许可证不在清单 → 拒绝（理由可读）</li>
+          <li>没有下载链接 → 拒绝</li>
+          <li>付费墙 URL（Sci-Hub 等）→ 永远拒绝</li>
+        </ul>
+      </details>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d"><code>download/compliance.py</code> 存在，<code>test_download_compliance.py</code> 全绿（约 +10 测试）。</div></div>
+      <pre>"E:/Develop/Anaconda/envs/python_3.13/python.exe" -m pytest tests/test_download_compliance.py</pre>
+    </div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="2">✓</div>
+        <div><p class="step-title">第 2 天 · M3-2 下载执行器</p>
+        <p class="step-meta">约 2 小时</p></div>
+      </div>
+      <div class="block"><h4>做什么</h4><p style="font-size:13px;margin:0;">真正「下载」的函数，带安全校验：大小上限、超时、%PDF 魔数、SHA256。</p></div>
+      <div class="block"><h4>怎么做</h4>
+        <ol style="margin:0;padding-left:20px;font-size:13px;">
+          <li>新建 <code>download/fetcher.py</code></li>
+          <li>每个校验点都先写对应测试</li>
+          <li>测试用假 HTTP 客户端（复用 tests/fakes.py 思路），零网络</li>
+        </ol>
+      </div>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d"><code>fetcher.py</code> 存在，测试绿（+8~10 测试）。超限报错不静默截断。</div></div>
+    </div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="3">✓</div>
+        <div><p class="step-title">第 3 天 · M3-3 下载编排服务</p>
+        <p class="step-meta">约 2 小时</p></div>
+      </div>
+      <div class="block"><h4>做什么</h4><p style="font-size:13px;margin:0;">把第 1、2 天串起来：合规判断 → 下载 → 产出 DownloadRecord。</p></div>
+      <div class="block"><h4>怎么做</h4>
+        <ol style="margin:0;padding-left:20px;font-size:13px;">
+          <li>新建 <code>download/service.py</code></li>
+          <li>先合规判断，允许才下载；拒绝则产出「跳过」记录（不是失败）</li>
+          <li>单文件失败隔离，复用 M1 的 DownloadRecord / DownloadStatus 枚举</li>
+        </ol>
+      </div>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d"><code>service.py</code> 存在，测试绿（+10 测试）。「跳过」与「失败」能被区分。</div></div>
+    </div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="4">✓</div>
+        <div><p class="step-title">第 4 天 · M3-4 下载记录落库</p>
+        <p class="step-meta">约 2 小时</p></div>
+      </div>
+      <div class="block"><h4>做什么</h4><p style="font-size:13px;margin:0;">新建 <code>download_records</code> 表，把下载结果存进 SQLite。</p></div>
+      <div class="block"><h4>怎么做</h4>
+        <ol style="margin:0;padding-left:20px;font-size:13px;">
+          <li>扩展 <code>storage/</code>，参考 kb_store.py 三表写法</li>
+          <li>字段可审计：URL、时间、大小、许可证、SHA256</li>
+          <li>测试：写入 → 读回 → 断言字段完整</li>
+        </ol>
+      </div>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d"><code>download_records</code> 表可读写，测试绿（+5 测试）。</div></div>
+    </div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="5">✓</div>
+        <div><p class="step-title">第 5 天 · M3-5 CLI 入口</p>
+        <p class="step-meta">约 2 小时</p></div>
+      </div>
+      <div class="block"><h4>做什么</h4><p style="font-size:13px;margin:0;">命令行入口，演示与验收用。</p></div>
+      <div class="block"><h4>怎么做</h4>
+        <ol style="margin:0;padding-left:20px;font-size:13px;">
+          <li>新建 <code>download/cli.py</code>，仿照 ingest/cli.py</li>
+          <li>命令形如：<code>python -m paper_evidence_qa.download.cli &lt;url&gt; --db kb.sqlite3</code></li>
+        </ol>
+      </div>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d">CLI 可运行，能打印 DownloadRecord。</div></div>
+    </div>
+
+    <div class="card">
+      <div class="step-head">
+        <div class="step-check" data-step="6">✓</div>
+        <div><p class="step-title">第 6 天 · 三模块串联实弹演示（M3 验收）</p>
+        <p class="step-meta"><span class="badge b-todo">收尾</span>约 2 小时</p></div>
+      </div>
+      <div class="block"><h4>做什么</h4><p style="font-size:13px;margin:0;">M2 检索 → M3 下载 → M5 入库，真实联网跑通全链路。</p></div>
+      <div class="block"><h4>验收清单</h4>
+        <ul class="checklist">
+          <li><input type="checkbox"> 全量 pytest 绿（约 300 条）</li>
+          <li><input type="checkbox"> 合规判断是纯函数，拒绝理由可落记录</li>
+          <li><input type="checkbox"> 未授权联网时零 HTTP 调用</li>
+          <li><input type="checkbox"> 下载记录逐字段可审计</li>
+          <li><input type="checkbox"> 三模块串联可一键复现</li>
+          <li><input type="checkbox"> 契约同步进 doc/接口与字段.md</li>
+        </ul>
+      </div>
+      <div class="midstate"><div class="t">本步中间态</div><div class="d">一条命令跑通「检索→下载→入库」，M3 完成可归档。</div></div>
+    </div>
+  </div>
+
+  <div class="phase">
+    <div class="phase-title"><span class="phase-dot" style="background:var(--blue);"></span>阶段三 · 后续模块（M4 → M11）</div>
+
+    <div class="card">
+      <p class="step-title">W2 · M4 去重与版本关系</p>
+      <p class="step-meta">确定性合并 + 版本族</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">同一论文四源合并为 1 条；preprint 与期刊版同族，权威版本可测。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W3 · M6 召回与重排 <span class="badge b-todo">里程碑①</span></p>
+      <p class="step-meta">BGE-M3 向量 + 混合召回</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">本地库「检索得出来」，Recall@K 可测，端到端检索打通。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W4 · M8 带引用的证据回答生成 <span class="badge b-todo">里程碑②</span></p>
+      <p class="step-meta">Claim/Answer + 引用定位</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">问题 → 带页码/章节引用的回答或明确拒答，全链路回答打通。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W5 · M9 Agent 编排（LangGraph）</p>
+      <p class="step-meta">动态选工具 + 停止条件</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">关联网/清空本地库两种场景均能独立工作，预算与停止条件生效。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W6 · M7 充分性判断 + M10 检索记录 <span class="badge b-todo">里程碑③</span></p>
+      <p class="step-meta">决策开关 + 留痕审计</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">证据不足触发继续检索；每次任务检索轨迹可审计、可复现。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W7 · M11 测试与评估闭环</p>
+      <p class="step-meta">7 项指标 + 失败回归</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">Recall@K、引用准确率、拒答准确率等指标齐备，失败样例进回归集。</div></div>
+    </div>
+    <div class="card">
+      <p class="step-title">W8 · 演示准备与个人答辩</p>
+      <p class="step-meta">可复现 + 代码解释</p>
+      <div class="midstate"><div class="t">中间态</div><div class="d">固定命令一键复现，核心模块能张口就答，文档归档完成。</div></div>
+    </div>
+  </div>
+
+  <div class="note">
+    使用说明：每完成一天的步骤，点击左侧勾选框打勾，顶部进度条会自动更新，勾选状态保存在浏览器本地，刷新不会丢。
+  </div>
+</div>
+
+<script>
+(function(){
+  var STORE = 'paper_qa_plan_v1';
+  var checks = document.querySelectorAll('.step-check');
+  var done = {};
+  try{ done = JSON.parse(localStorage.getItem(STORE) || '{}'); }catch(e){ done = {}; }
+
+  function render(){
+    var total = checks.length, fin = 0;
+    checks.forEach(function(c){
+      var id = c.getAttribute('data-step');
+      if(done[id]){ c.classList.add('done'); fin++; }
+      else{ c.classList.remove('done'); }
+    });
+    var pct = Math.round(fin/total*100);
+    document.getElementById('pfill').style.width = pct + '%';
+    document.getElementById('ptxt').textContent = pct + '%';
+  }
+
+  checks.forEach(function(c){
+    c.addEventListener('click', function(){
+      var id = c.getAttribute('data-step');
+      if(done[id]){ delete done[id]; }
+      else{ done[id] = true; }
+      try{ localStorage.setItem(STORE, JSON.stringify(done)); }catch(e){}
+      render();
+    });
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

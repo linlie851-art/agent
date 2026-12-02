@@ -202,6 +202,10 @@ __all__ = [
     "TEST_MAILTO",
     "FakeCall",
     "FakeHttpClient",
+    "FakeBinaryClient",
+    "BinaryResponse",
+    "SAMPLE_PDF_BYTES",
+    "binary_response",
     "default_routes",
     "empty_routes",
     "failing_routes",
@@ -210,3 +214,35 @@ __all__ = [
     "load_fixture_text",
     "text_response",
 ]
+
+from dataclasses import dataclass
+
+@dataclass
+class BinaryResponse:
+    """假字节响应：只有 Fetcher 需要的两个属性。"""
+    url: str
+    status_code: int
+    content: bytes
+
+def binary_response(url: str, content: bytes, *, status_code: int = 200) -> BinaryResponse:
+    return BinaryResponse(url=url, status_code=status_code, content=content)
+
+
+SAMPLE_PDF_BYTES = b"%PDF-1.4\n%fake sample pdf for tests\n1 0 obj\nendobj\ntrailer\n%%EOF"
+"""测试用最小 PDF 字节。开头满足 %PDF 魔数，内容是脱敏假数据，不依赖任何真实文件。"""
+
+
+class FakeBinaryClient:
+    """假字节客户端（M3 下载测试用）：按预置路由返回响应，并记录调用次数。
+
+    与 FakeHttpClient 的分工：那个返回文本（M2 API 响应），这个返回字节
+    （M3 下载文件）。call_count 供编排层测试断言"合规拒绝时零请求"。
+    """
+
+    def __init__(self) -> None:
+        self.responses: dict[str, BinaryResponse] = {}
+        self.call_count = 0
+
+    def get(self, url: str) -> BinaryResponse:
+        self.call_count += 1
+        return self.responses[url]

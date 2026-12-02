@@ -1,18 +1,3 @@
-"""适配器装配与检索编排（M2）。
-
-这是联网链路的对外入口。上层的 M7 / M9 只需要调 ``SearchService.search``，
-不必知道四个源各自怎么拼请求。
-
-三条设计要点：
-
-1. **未授权绝不联网。** ``allow_online=false`` 时一个请求都不发。
-   这不是"发出去再拒绝"，而是根本不进入 adapter。隐藏测试会关闭联网来验证这一点，
-   所以它是设计里的一等公民，不是异常分支。
-2. **单源失败不拖垮整体。** 某个源挂了、被限流了、改格式了，其余源照常返回；
-   失败信息落在该源自己的 ``RetrievalRecord.error`` 上，谁挂了一目了然。
-3. **失败与空结果必须可区分。** ``error`` 非空就是失败，``result_count=0`` 才是
-   "确实没有"。把 429 说成"没搜到"是最危险的谎，这里从类型上堵住。
-"""
 
 from __future__ import annotations
 
@@ -57,7 +42,6 @@ ONLINE_SOURCE_NAMES: tuple[SourceName, ...] = (
     SourceName.ARXIV,
     SourceName.SEMANTIC_SCHOLAR,
 )
-"""联网链路涉及的来源。本地知识库不在其中——本地检索是 M5/M6 的事。"""
 
 ADAPTER_CLASSES: Mapping[SourceName, type[SourceAdapter]] = {
     SourceName.OPENALEX: OpenAlexAdapter,
@@ -156,11 +140,7 @@ class SourceRegistry:
         return self._adapters.get(name)
 
     def enabled_adapters(self) -> list[SourceAdapter]:
-        """按固定顺序返回启用的适配器。
 
-        顺序固定是为了让检索记录、缓存键和评估结果都可复现——
-        遍历字典顺序会让同一份输入产生不同的输出顺序。
-        """
         return [
             self._adapters[name]
             for name in ONLINE_SOURCE_NAMES
@@ -252,11 +232,7 @@ class SearchService:
         open_access_only: bool = False,
         sources: Sequence[SourceName] | None = None,
     ) -> SearchOutcome:
-        """执行一轮跨源检索。
 
-        ``sources`` 可指定只用其中几个源（例如只想扩展引用网络时只唤醒
-        Semantic Scholar），不传则使用全部启用的源。
-        """
         if round_index < 1:
             raise ValueError("round_index 从 1 开始")
 
@@ -406,12 +382,7 @@ class SearchService:
         )
 
     def _safe_fetch(self, adapter: SourceAdapter, query: SourceQuery) -> SourceFetchResult:
-        """调用适配器，保证**任何**异常都变成"这个源失败了"，而不是中断整轮检索。
 
-        ``SourceError`` 是预期内的失败（限流、上游故障、格式变化）。
-        其余异常说明是程序缺陷，同样不让它中断整轮，但错误码老老实实写
-        ``internal_error`` 并附上异常类型——**不允许把代码 bug 说成"上游不可用"**。
-        """
         try:
             return adapter.fetch(query)
         except SourceError as exc:

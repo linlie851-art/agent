@@ -1,9 +1,3 @@
-"""入库编排（M5）。
-
-职责：文件校验 → 调解析器 → 分块 → 组装 ``Chunk`` / ``KBVersion``。
-确定性规则全部由代码执行；单文件失败被隔离为 ``PaperIngestFailure``，
-全部失败才抛错——绝不产出"空成功"。
-"""
 
 from __future__ import annotations
 
@@ -14,6 +8,7 @@ from pathlib import Path
 from paper_evidence_qa.ingest.chunker import chunk_document
 from paper_evidence_qa.ingest.errors import IngestError
 from paper_evidence_qa.ingest.models import (
+    IngestOptions,
     IngestRequest,
     IngestResult,
     PaperIngestFailure,
@@ -26,11 +21,9 @@ from paper_evidence_qa.schemas.common import ErrorCode
 from paper_evidence_qa.schemas.domain import Chunk, KBVersion
 
 CHUNK_STRATEGY = "fixed-v1"
-"""本任务冻结的分块策略名。chunk size 对照实验引入新策略时再扩展。"""
 
 
 class IngestService:
-    """入库编排入口。``parser`` 按协议注入，测试用假实现，生产用 Docling。"""
 
     def __init__(self, parser) -> None:  # noqa: ANN001 — 协议注入，保持宽松
         self._parser = parser
@@ -42,8 +35,19 @@ class IngestService:
         parser_name = ""
         parser_version = ""
 
+        # 外部 paper_id 的 key 做路径归一化：调用方可能给相对路径，服务手里是绝对路径。
+        # 不归一化会静默退回哈希 ID——不报错，最难排查。
+        external_ids = {
+            Path(key).expanduser().resolve(): value
+            for key, value in request.paper_ids.items()
+        }
+
         for source_path in request.files:
-            outcome = self._ingest_one(source_path, request.options, None)
+            outcome = self._ingest_one(
+                source_path,
+                request.options,
+                external_ids.get(source_path.expanduser().resolve()),
+            )
             if isinstance(outcome, PaperIngestFailure):
                 failures.append(outcome)
                 continue
@@ -86,7 +90,12 @@ class IngestService:
         )
         return IngestResult(papers=papers, failures=failures, chunks=chunks, kb_version=kb)
 
-    def _ingest_one(self, source_path: Path, options, kb_id: str | None) -> dict | PaperIngestFailure:  # noqa: ANN001
+    def _ingest_one(
+        self,
+        source_path: Path,
+        options: IngestOptions,
+        external_paper_id: str | None = None,
+    ) -> dict | PaperIngestFailure:
         path = str(source_path)
         if not source_path.exists():
             return PaperIngestFailure(
@@ -119,7 +128,9 @@ class IngestService:
                 source_path=path, code=error.code, message=error.message, details=error.details
             )
 
-        paper_id = deterministic_id("ppr", digest)
+        # 外部（M4 合并后的）ID 优先：它承载 DOI/arXiv 层面的同一性，
+        # 跨 PDF 版本保持一致；缺失时才退回内容哈希（M5 单独使用时走这条）。
+        paper_id = external_paper_id or deterministic_id("ppr", digest)
         signature = f"{CHUNK_STRATEGY}:{options.chunk_size}:{options.chunk_overlap}"
         built = [
             Chunk(
