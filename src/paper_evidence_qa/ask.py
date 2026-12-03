@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from paper_evidence_qa.env import load_dotenv
 from paper_evidence_qa.ids import deterministic_id
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查用
@@ -48,6 +49,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-save", action="store_true", help="不把本次问答写入 answers 表")
     parser.add_argument("--show-evidence", action="store_true", help="额外打印证据原文片段")
     args = parser.parse_args(argv)
+
+    # 入口层才读 .env：核心模块仍只认环境变量，否则"密钥从哪来"不可解释。
+    # 与 agent/cli.py 保持一致，否则两个命令一个能跑一个报缺密钥。
+    load_dotenv()
 
     if not args.db.exists():
         print(f"找不到知识库：{args.db}\n先跑一次入库：python -m paper_evidence_qa.ingest.cli <pdf> --db {args.db}", file=sys.stderr)

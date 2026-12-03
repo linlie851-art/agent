@@ -147,7 +147,13 @@ class TestEarlyExits:
     def test_missing_api_key_returns_2(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """缺密钥要在**打开库之前**就失败，不能先编码 211 块向量再报错。"""
+        """缺密钥要在**打开库之前**就失败，不能先编码 211 块向量再报错。
+
+        入口层会读当前目录的 ``.env``，所以必须把工作目录挪到空的临时目录，
+        才能构造出"环境变量和 .env 都没有"这个真实缺省场景；否则在仓库根
+        跑测试时会读到开发者自己的 .env，用例通过与否取决于本机配置。
+        """
+        monkeypatch.chdir(tmp_path)
         monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
         db = tmp_path / "kb.sqlite3"
         db.write_bytes(b"")
