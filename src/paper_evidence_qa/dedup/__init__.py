@@ -36,6 +36,8 @@ from paper_evidence_qa.dedup.versions import (
     VersionGroup,
     author_surnames,
     find_version_groups,
+    pick_one_per_family,
+    representative_map,
     title_keywords,
     version_type_of,
 )
@@ -52,6 +54,8 @@ __all__ = [
     "identity_keys",
     "merge_candidates",
     "merge_group",
+    "pick_one_per_family",
+    "representative_map",
     "resolve_identities",
     "resolve_version_groups",
     "title_keywords",

@@ -469,6 +469,55 @@ def _confidence_for(
     return score.confidence if score is not None else 0.5
 
 
+def representative_map(families: Sequence[VersionGroup]) -> dict[str, str]:
+    """成员 ``paper_id`` → 该族代表 ``paper_id``。
+
+    代表的选择规则在 ``_representative_paper_id``：权威版可下就下权威版；
+    否则退到族内能下到全文的那篇（期刊版封闭、预印本开放是最常见的组合）；
+    全族都下不到时仍留权威版当代表——返回空会让"这一族下不了"与"没有这一族"
+    混为一谈，下游就没法报告原因了。
+    """
+    mapping: dict[str, str] = {}
+    for family in families:
+        chosen = _representative_paper_id(family)
+        for member in family.members:
+            mapping[member.paper_id] = chosen
+    return mapping
+
+
+def pick_one_per_family(results, families: Sequence[VersionGroup]) -> list:
+    """同一项工作的多个版本只留一篇去下载，保持输入顺序。
+
+    为什么必须去这一步：``merge_candidates`` 消除的是"同一篇论文的多源记录"，
+    但预印本与它的会议版**是两条不同的记录**（DOI 不同、PDF 也不同）。都下都入库，
+    同一项工作会在知识库里占多份、同一事实被算成多条证据——chunk 数量翻倍，
+    chunk size 对照实验的指标直接失真。
+
+    入参是 ``MergeResult`` 序列，这里只读 ``result.paper.paper_id``；
+    不写死类型是为了让 ``dedup`` 不反向依赖合并模块。
+    """
+    representative = representative_map(families)
+    return [
+        result
+        for result in results
+        if representative.get(result.paper.paper_id, result.paper.paper_id)
+        == result.paper.paper_id
+    ]
+
+
+def _representative_paper_id(family: VersionGroup) -> str:
+    """族内代表：权威版可下载 → 权威版；否则首个可下载成员；否则权威版。"""
+    canonical = family.canonical
+    canonical_id = canonical.paper_id if canonical else None
+
+    if canonical is not None and canonical.oa_url:
+        return canonical.paper_id
+    for member in family.members:
+        if member.oa_url:
+            return member.paper_id
+    return canonical_id if canonical_id else family.members[0].paper_id
+
+
 __all__ = [
     "AUTHOR_OVERLAP_THRESHOLD",
     "TITLE_KEYWORD_THRESHOLD",
@@ -477,6 +526,8 @@ __all__ = [
     "VersionGroup",
     "author_surnames",
     "find_version_groups",
+    "pick_one_per_family",
+    "representative_map",
     "title_keywords",
     "version_type_of",
 ]

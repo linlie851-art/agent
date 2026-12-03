@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
 from paper_evidence_qa.dedup import (
-    MergeResult,
-    VersionGroup,
     find_version_groups,
     merge_candidates,
+    pick_one_per_family,
     resolve_identities,
     resolve_version_groups,
 )
@@ -50,48 +48,6 @@ def pick_allowed(candidates: list[SourceCandidate], *, limit: int = 3) -> list[S
             if len(picked) >= limit:
                 break
     return picked
-
-
-def pick_one_per_family(
-    results: Sequence[MergeResult],
-    families: Sequence[VersionGroup],
-) -> list[MergeResult]:
-    """同一项工作的多个版本只留一篇去下载。保持输入顺序。
-
-    为什么必须去这一步：``merge_candidates`` 消除的是"同一篇论文的多源记录"，
-    但预印本与它的会议版**是两条不同的记录**（DOI 不同、PDF 也不同）。都下都入库，
-    同一项工作会在知识库里占多份、同一事实被算成多条证据——chunk 数量翻倍，
-    chunk size 对照实验的指标直接失真。
-
-    代表选择：权威版本能下就下权威版；否则退到族内能下到全文的那篇（常见情形是
-    期刊版封闭、预印本开放）；全族都下不到时仍留权威版作代表，让下游合规层去拒绝
-    ——不能返回空，否则"这一族下不了"和"没有这一族"就分不清了。
-    """
-    representative: dict[str, str] = {}
-    for family in families:
-        chosen = _representative_paper_id(family)
-        for member in family.members:
-            representative[member.paper_id] = chosen
-
-    return [
-        result
-        for result in results
-        if representative.get(result.paper.paper_id, result.paper.paper_id)
-        == result.paper.paper_id
-    ]
-
-
-def _representative_paper_id(family: VersionGroup) -> str:
-    """族内代表：权威版可下载 → 权威版；否则首个可下载成员；否则权威版。"""
-    canonical = family.canonical
-    canonical_id = canonical.paper_id if canonical else None
-
-    if canonical is not None and canonical.oa_url:
-        return canonical.paper_id
-    for member in family.members:
-        if member.oa_url:
-            return member.paper_id
-    return canonical_id if canonical_id else family.members[0].paper_id
 
 
 def main(argv: list[str] | None = None) -> int:
