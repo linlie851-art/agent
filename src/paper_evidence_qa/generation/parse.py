@@ -88,6 +88,15 @@ class ParsedAnswer:
     claims: tuple[ParsedClaim, ...] = ()
     conflicts: tuple[ParsedConflict, ...] = ()
     missing: tuple[str, ...] = ()
+    next_queries: tuple[str, ...] = ()
+    """模型自拟的下一轮检索式。
+
+    与 ``missing`` 分开是有实测依据的：``missing`` 是给人读的缺口说明
+    （"关于 transformer 注意力复杂度的直接陈述"），拿去检索时中文长句
+    在英文语料上同时让词法匹配落空、语义被摊平。``next_queries`` 是给
+    机器查的关键词短语，两者用途不同，不能互相顶替。
+    """
+
     diagnostics: CitationDiagnostics = field(default_factory=CitationDiagnostics)
 
 
@@ -137,6 +146,7 @@ def parse_answer(raw: str, *, evidence_count: int) -> ParsedAnswer:
         claims=claims,
         conflicts=conflicts,
         missing=missing,
+        next_queries=_parse_next_queries(data.get("next_queries")),
         diagnostics=CitationDiagnostics(
             out_of_range=tuple(sorted(out_of_range)),
             dropped_claims=dropped,
@@ -269,6 +279,28 @@ def _parse_missing(raw: Any) -> tuple[tuple[str, ...], int]:
         return (), 1
     items = tuple(m.strip() for m in raw if isinstance(m, str) and m.strip())
     return items, 0
+
+
+def _parse_next_queries(raw: Any, limit: int = 3) -> tuple[str, ...]:
+    """模型自拟的检索式。容错到底，不计数。
+
+    与 ``missing`` 不同，这个字段是**锦上添花**：模型没给或给了怪格式，
+    编排层退回用 ``missing`` 生成查询即可，主流程不该因此受损。所以它
+    不计入 ``skipped_items``——那个指标衡量的是"模型输出崩了多少"，
+    混进一个可选字段会稀释信号。
+    """
+    if not isinstance(raw, list):
+        return ()
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if text and text not in seen:
+            seen.append(text)
+        if len(seen) >= limit:
+            break
+    return tuple(seen)
 
 
 def _resolve_answerable(raw: Any, claims: tuple[ParsedClaim, ...]) -> tuple[bool, bool]:

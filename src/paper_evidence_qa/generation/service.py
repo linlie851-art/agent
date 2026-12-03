@@ -68,6 +68,29 @@ class AnswerResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     asked_at: datetime = datetime(1970, 1, 1, tzinfo=UTC)
+    answerable: bool = True
+    """模型自己的判定：给它的证据够不够回答问题。
+
+    与 ``answer.refused`` 不是一回事——拒答可能是"空召回"（没调模型）、
+    "模型说不可答"、或"模型说可答却拿不出可定位引用"。编排层要靠这个字段
+    区分"该换查询再试"和"问的就是库外的事"。
+    """
+
+    missing: tuple[str, ...] = ()
+    """模型自述还缺什么信息。M9 拿它当下一轮的检索查询。
+
+    这条信息在 M8 里被解析出来过、却随 ``ParsedAnswer`` 一起丢掉了——
+    出 service 层就没了。编排需要它，所以补回在这里，带默认值不影响旧调用方。
+    """
+
+    next_queries: tuple[str, ...] = ()
+    """模型自拟的下一轮检索式（M9 补）。
+
+    实测依据：拿 ``missing`` 的原文去检索，得到的是"关于 transformer 注意力
+    复杂度（如 O(n²d) 或 O(n²) 等具体量级/公式）的直接陈述"这种句子——中文、
+    长句、带括号注释。它在英文语料上同时让 BM25 落空、让句向量被摊平，
+    两轮下来只多捞回 2~3 段无关内容，token 却涨了六百。
+    """
 
 
 class AnswerGenerator:
@@ -112,6 +135,7 @@ class AnswerGenerator:
                 EMPTY_RECALL_REFUSAL,
                 diagnostics=CitationDiagnostics(),
                 asked_at=asked_at,
+                missing=(EMPTY_RECALL_REFUSAL,),
             )
 
         used_hits = fit_hits(hits, max_chars=self._max_chars)
@@ -137,16 +161,23 @@ class AnswerGenerator:
                 question,
                 _refusal_reason(parsed),
                 diagnostics=_with_hit_counts(parsed.diagnostics, used_hits, ()),
+                missing=parsed.missing,
+                next_queries=parsed.next_queries,
                 **common,
             )
 
         if not parsed.claims:
             # 声称能答却拿不出任何可定位的引用。此时返回一个没有 [n] 的"答案"，
             # 就是本课题要防的"看起来有依据、实际无依据"。
+            #
+            # answerable 保持 True：模型确实认为能答，缺的是引用而不是知识。
+            # 编排层靠 diagnostics.unreferenced_answer 把这两种"拒答"分开。
             return self._refuse(
                 question,
                 _unsupported_claim_reason(parsed),
                 diagnostics=_with_hit_counts(parsed.diagnostics, used_hits, ()),
+                answerable=True,
+                missing=parsed.missing,
                 **common,
             )
 
@@ -164,6 +195,11 @@ class AnswerGenerator:
             diagnostics=_with_hit_counts(
                 parsed.diagnostics, used_hits, tuple(by_number)
             ),
+            # 答出来的回答也可能自述"还有 X 没覆盖到"。这在多轮编排里是
+            # 有效信号：第一轮答了，但留着缺口，图可以选择再检索一轮。
+            answerable=True,
+            missing=parsed.missing,
+            next_queries=parsed.next_queries,
             **common,
         )
 
@@ -178,6 +214,9 @@ class AnswerGenerator:
         used_hits: tuple[Hit, ...] = (),
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        answerable: bool = False,
+        missing: tuple[str, ...] = (),
+        next_queries: tuple[str, ...] = (),
     ) -> AnswerResult:
         return AnswerResult(
             answer=Answer(question=question, refused=True, refusal_reason=reason),
@@ -188,6 +227,9 @@ class AnswerGenerator:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             asked_at=asked_at,
+            answerable=answerable,
+            missing=missing,
+            next_queries=next_queries,
         )
 
 

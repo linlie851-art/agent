@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from paper_evidence_qa.generation.prompt import build_messages
+from paper_evidence_qa.generation.prompt import SYSTEM_PROMPT, build_messages
 from paper_evidence_qa.retrieval.semantic import Hit
 
 
@@ -204,3 +204,31 @@ class TestPromptRules:
     def test_system_prompt_declares_citation_format(self) -> None:
         system = system_text(build_messages("q", [make_hit(1)]))
         assert "citations" in system
+
+
+# ---------------------------------------------------------------- 下一轮检索式
+
+
+class TestNextQueryInstruction:
+    """让模型自己给检索式（M9 补）。
+
+    实测依据：拿 ``missing`` 原文当查询，得到的是"关于 transformer 注意力
+    复杂度（如 O(n²d) 或 O(n²) 等具体量级/公式）的直接陈述"——中文、长句、
+    带括号注释。它在英文语料上同时让 BM25 落空、让句向量被摊平：两轮下来
+    只多捞回 2~3 段无关内容，token 涨了六百，答案一个字没变。
+    """
+
+    def test_schema_declares_the_field(self) -> None:
+        assert '"next_queries"' in SYSTEM_PROMPT
+
+    def test_asks_for_keyword_phrases_not_sentences(self) -> None:
+        """缺口描述是句子，检索式是短语。这个区别决定了下一轮有没有用。"""
+        assert "关键词短语" in SYSTEM_PROMPT
+
+    def test_tells_the_model_to_use_english_for_english_corpus(self) -> None:
+        """跨语言检索：中文查询打不中英文语料，这是 M6 实测的已知失效点。"""
+        assert "用英文" in SYSTEM_PROMPT
+
+    def test_forbids_repeating_the_original_question(self) -> None:
+        """原问题重查必然同样结果——那一轮是纯浪费。"""
+        assert "不要重复原问题" in SYSTEM_PROMPT

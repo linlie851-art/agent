@@ -281,3 +281,62 @@ class TestMissing:
         )
         assert parsed.missing == ()
         assert parsed.diagnostics.skipped_items >= 1
+
+
+# ---------------------------------------------------------------- 下一轮检索式
+
+
+class TestNextQueries:
+    def test_parses_list(self) -> None:
+        parsed = parse_answer(
+            payload(next_queries=["attention complexity", "O(n^2) memory"]),
+            evidence_count=3,
+        )
+        assert parsed.next_queries == ("attention complexity", "O(n^2) memory")
+
+    def test_absent_field_yields_empty(self) -> None:
+        assert parse_answer(payload(), evidence_count=3).next_queries == ()
+
+    def test_dedupes(self) -> None:
+        parsed = parse_answer(
+            payload(next_queries=["chunk size", "chunk size"]), evidence_count=3
+        )
+        assert parsed.next_queries == ("chunk size",)
+
+    def test_drops_blank_and_non_string(self) -> None:
+        parsed = parse_answer(
+            payload(next_queries=["  ", 42, "chunk size", None]), evidence_count=3
+        )
+        assert parsed.next_queries == ("chunk size",)
+
+    def test_caps_at_three(self) -> None:
+        """一轮只查一条，多余的没用；但留几条方便人工看模型在想什么。"""
+        parsed = parse_answer(
+            payload(next_queries=["a", "b", "c", "d", "e"]), evidence_count=3
+        )
+        assert parsed.next_queries == ("a", "b", "c")
+
+    def test_not_a_list_yields_empty(self) -> None:
+        parsed = parse_answer(payload(next_queries="attention"), evidence_count=3)
+        assert parsed.next_queries == ()
+
+    def test_does_not_count_as_structural_damage(self) -> None:
+        """这个字段是锦上添花：格式不对退回用 missing 生成查询即可。
+
+        计入 ``skipped_items`` 会稀释"模型输出崩了多少"这个信号。
+        """
+        parsed = parse_answer(payload(next_queries="不是列表"), evidence_count=3)
+        assert parsed.diagnostics.skipped_items == 0
+
+    def test_parsed_even_when_answerable_is_false(self) -> None:
+        parsed = parse_answer(
+            payload(
+                answerable=False,
+                claims=[],
+                missing=["缺少复杂度分析"],
+                next_queries=["attention complexity"],
+            ),
+            evidence_count=3,
+        )
+        assert parsed.answerable is False
+        assert parsed.next_queries == ("attention complexity",)
