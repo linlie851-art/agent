@@ -670,6 +670,33 @@ def _ingest(ctx: ToolContext, **arguments: Any) -> ToolResult:
     )
 
 
+def _match_papers(ctx: ToolContext, needle: str) -> list[tuple[str, str]]:
+    """按标题片段在库里找论文，返回 ``[(paper_id, title)]``。
+
+    只做子串匹配，不做模糊或语义匹配：标题记错时宁可让模型问清楚，也不要
+    挑一个"最像的"——那会拿另一篇论文的全文去回答，而且整个过程看起来完全正常。
+    """
+    text = " ".join(needle.split()).lower()
+    if not text:
+        return []
+    ids = [row["paper_id"] for row in ctx.kb.list_papers()]
+    metadata = ctx.identity.load_metadata(ids)
+    matches: list[tuple[str, str]] = []
+    for paper_id in ids:
+        info = metadata.get(paper_id)
+        title = (info.title if info is not None and info.title else "") or ""
+        if title and text in title.lower():
+            matches.append((paper_id, title))
+    return matches
+
+
+def _known_titles(ctx: ToolContext, limit: int = 8) -> str:
+    ids = [row["paper_id"] for row in ctx.kb.list_papers()]
+    metadata = ctx.identity.load_metadata(ids)
+    titles = [info.title for info in metadata.values() if info.title][:limit]
+    return "；".join(title[:44] for title in titles) if titles else "（库里没有带标题的论文）"
+
+
 def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
     question = _text(arguments, "question", max_chars=1000)
     k = _integer(arguments, "k", default=ctx.k, minimum=1, maximum=30)
@@ -680,6 +707,23 @@ def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
     version = ctx.latest_version()
     if version is None:
         return ToolResult.failure("知识库是空的，没有可检索的内容。先找论文、下载、入库。")
+
+    paper = _text(arguments, "paper", required=False, max_chars=200)
+    paper_id: str | None = None
+    paper_title: str | None = None
+    if paper:
+        matches = _match_papers(ctx, paper)
+        if not matches:
+            return ToolResult.failure(
+                f"库里没有标题含「{paper}」的论文。现有的是：{_known_titles(ctx)}。"
+                "用更短的标题片段重试，或先 library_status 看清单。"
+            )
+        if len(matches) > 1:
+            listed = "；".join(title[:44] for _, title in matches[:6])
+            return ToolResult.failure(
+                f"「{paper}」匹配到 {len(matches)} 篇：{listed}。说得更具体一点。"
+            )
+        paper_id, paper_title = matches[0]
 
     from paper_evidence_qa.generation import DeepSeekChat
     from paper_evidence_qa.generation.service import AnswerGenerator
@@ -708,8 +752,37 @@ def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
             metadata_store=ctx.identity,
         )
 
-    hits = ctx._retriever.retrieve(question, mode=mode, k=k)
+    if paper_id is not None:
+        # 先在全库排序、再按论文过滤 = 在这篇论文内部排序。余弦与 BM25 都是
+        # 逐块独立打分，名次只看分数、不看论文归属，所以"全库前 N 名里属于它的
+        # 那些，顺序就是篇内顺序"。反过来只取 k 条再过滤会漏：它的块可能整体
+        # 排在别人后面，过滤完一条不剩，看起来像"这篇里没有相关内容"。
+        paper_total = sum(1 for chunk in chunks if chunk.paper_id == paper_id)
+        if paper_total == 0:
+            return ToolResult.failure(
+                f"《{paper_title}》在当前版本 {version} 里没有分块，可能入库没成功。"
+            )
+        # 库大了这里要换成底层按 paper 掩码检索；924 块全量排序是毫秒级，先这样。
+        ranked = ctx._retriever.retrieve(question, mode=mode, k=len(chunks))
+        hits = [hit for hit in ranked if hit.paper_id == paper_id][:k]
+        scope = f"单篇《{paper_title}》{paper_total} 块中的 {len(hits)} 块"
+    else:
+        hits = ctx._retriever.retrieve(question, mode=mode, k=k)
+        scope = f"全库 {len(hits)} 块"
+
     if not hits:
+        if paper_id is not None:
+            return ToolResult(
+                True,
+                f"《{paper_title}》里没有召回到与这个问题相关的段落。"
+                "换个说法，或者问整篇的主题、方法、结论。",
+                {
+                    "refused": True,
+                    "reason": "empty_recall",
+                    "hits": 0,
+                    "paper_id": paper_id,
+                },
+            )
         return ToolResult(
             True,
             "本地库里没有召回到任何相关段落，无法作答。"
@@ -732,7 +805,7 @@ def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
     labels = _citation_labels(result)
     number_of = {evidence.evidence_id: number for number, (evidence, _) in labels.items()}
 
-    lines = [f"回答（{mode}, k={k}, 版本 {version}）：", result.answer.summary or ""]
+    lines = [f"回答（{mode}, {scope}, 版本 {version}）：", result.answer.summary or ""]
     for claim in result.answer.claims:
         marks = "".join(f"[{number_of[i]}]" for i in claim.evidence_ids if i in number_of)
         lines.append(f"· {claim.text} {marks}".rstrip())
@@ -749,6 +822,9 @@ def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
         {
             "refused": False,
             "hits": len(hits),
+            "paper_id": paper_id,
+            "paper_title": paper_title,
+            "scope": scope,
             "claims": len(result.answer.claims),
             "evidence": len(labels),
             "model": result.model,
@@ -800,7 +876,7 @@ SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过�
 - search_papers：在线检索论文候选，返回带编号的列表和"能否下载"及原因
 - download_papers：按编号下载（编号只对最近一次检索有效，一次最多 10 篇）
 - ingest_papers：把已下载的 PDF 解析入库，产生新的知识库版本
-- ask_library：在本地知识库上带引用地回答研究问题
+- ask_library：在本地知识库上带引用地回答研究问题；传 paper=标题片段就只查那一篇
 - library_status：查看库里有多少论文
 
 工作原则：
@@ -812,9 +888,12 @@ SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过�
 3. **不要编造**。论文标题、编号、数字都只能来自工具返回值。工具没给的，就说没有。
 4. **cite 来自 ask_library**。回答研究问题时用它，并保留 [n] 编号引用；
    它说拒答就是证据不足，不要自己补答案。
-5. **注意耗时**。入库后第一次检索要给全部块编码，可能十几分钟；
-   提前告诉用户，别让它以为卡住。
-6. 用中文回答，简洁直接。候选表之外的说明控制在两句内。用户问"某篇为什么下不了"时，
+5. **别自己预测耗时**。只有工具返回里明确写了"要编码 N 块、约几分钟"，才把这句话转告用户；
+   工具没提就说明向量已就绪，不要说"要等十几分钟"。
+6. **问某一篇论文**（"这篇主要研究什么""发现了什么成果""它的局限是什么"）时，
+   ask_library 传 paper=标题片段、k=15~20：整篇总结要覆盖引言和结论，k=10 通常只拿到方法段。
+   标题记不准就问用户，不要挑一个看起来像的。
+7. 用中文回答，简洁直接。候选表之外的说明控制在两句内。用户问"某篇为什么下不了"时，
    再调 search_papers 并传 include_blocked=true，别靠猜。
 """
 
@@ -913,15 +992,26 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
             name="ask_library",
             description=(
                 "在本地知识库上回答研究问题，返回带 [n] 编号的引用。"
+                "传 paper 就只在这一篇论文里找证据（问单篇的主题/方法/结论时用）。"
                 "证据不足时会拒答——这是正确行为，不要据此自己编答案。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "要问的问题"},
+                    "paper": {
+                        "type": "string",
+                        "description": (
+                            "只想问某一篇时传它的标题片段，如 'Lost in the Middle'。"
+                            "不传就是全库检索。标题记不准就问用户，不要猜。"
+                        ),
+                    },
                     "k": {
                         "type": "integer",
-                        "description": "召回多少段作证据，默认 10，1~30",
+                        "description": (
+                            "召回多少段作证据，默认 10，1~30。"
+                            "问单篇的'主要研究什么/有什么成果'这类整篇问题时给 15~20"
+                        ),
                     },
                     "mode": {
                         "type": "string",

@@ -408,3 +408,351 @@ class TestToolSpecs:
                     assert field_name in props, f"{tool.name}.{field_name} 不在 properties 里"
         finally:
             ctx.close()
+
+
+class _FakeKB:
+    """只提供 _ask 走到检索前需要的那几个方法。"""
+
+    def __init__(self, paper_ids, chunks=(), version="kb_test") -> None:
+        self._paper_ids = list(paper_ids)
+        self._chunks = list(chunks)
+        self._version = version
+
+    def list_papers(self):
+        return [{"paper_id": pid} for pid in self._paper_ids]
+
+    def list_kb_versions(self):
+        return [self._version]
+
+    def load_kb(self, version):
+        return version, self._chunks
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeIdentity:
+    def __init__(self, titles) -> None:
+        self._titles = dict(titles)
+
+    def load_metadata(self, ids):
+        return {
+            pid: SimpleNamespace(title=self._titles[pid])
+            for pid in ids
+            if pid in self._titles
+        }
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeRetriever:
+    """按传入顺序原样返回，用来观察 _ask 怎么调用它、怎么过滤。"""
+
+    kb_version = "kb_test"
+
+    def __init__(self, hits) -> None:
+        self._hits = list(hits)
+        self.calls = []
+
+    def retrieve(self, question, *, mode, k):
+        self.calls.append((question, mode, k))
+        return list(self._hits)
+
+
+def _hit(paper_id: str, index: int):
+    return SimpleNamespace(
+        paper_id=paper_id,
+        chunk_id=f"chk_{paper_id}_{index}",
+        citation_label=f"{paper_id} p.1",
+        page_from=1,
+        page_to=1,
+        text="x",
+        score=0.9,
+        rank=index,
+        routes=(),
+        route_ranks=(),
+    )
+
+
+class TestPaperScopedAsk:
+    """针对单篇论文问答：先按标题片段定位，再只在这一篇里取证据。"""
+
+    def test_partial_title_matches_case_insensitively(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _match_papers
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"])
+            ctx._identity = _FakeIdentity(
+                {
+                    "ppr_a": "Lost in the Middle: How Language Models Use Long Contexts",
+                    "ppr_b": "Dense X Retrieval",
+                }
+            )
+            matches = _match_papers(ctx, "  lost IN the middle ")
+        finally:
+            ctx.close()
+
+        assert [pid for pid, _ in matches] == ["ppr_a"]
+
+    def test_unknown_title_lists_what_is_in_the_library(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a"])
+            ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
+            result = _ask(ctx, question="讲了什么", paper="完全不存在")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "Dense X Retrieval" in result.content
+
+    def test_ambiguous_title_asks_for_a_longer_fragment(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"])
+            ctx._identity = _FakeIdentity(
+                {"ppr_a": "RAG for Education", "ppr_b": "RAG in Healthcare"}
+            )
+            result = _ask(ctx, question="讲了什么", paper="RAG")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "2 篇" in result.content
+
+    def test_scoped_ask_retrieves_whole_library_then_filters(self, tmp_path, monkeypatch) -> None:
+        """单篇检索必须"全库排序后过滤"，不能只取 k 条再过滤。
+
+        只取 k 条时，这篇的块可能整体排在别人后面，过滤完一条不剩——
+        看起来像"这篇里没有相关内容"，其实是取数方式错了。
+        """
+        from paper_evidence_qa.agent.tools import _ask
+
+        monkeypatch.setattr(
+            "paper_evidence_qa.retrieval.index_chunks",
+            lambda *a, **kw: SimpleNamespace(is_noop=True, embedded=0),
+        )
+
+        chunks = [
+            SimpleNamespace(paper_id="ppr_a"),
+            SimpleNamespace(paper_id="ppr_a"),
+            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(paper_id="ppr_b"),
+        ]
+        ordered = [_hit("ppr_b", 1), _hit("ppr_a", 2), _hit("ppr_b", 3), _hit("ppr_a", 4)]
+        seen: list = []
+
+        class _Generator:
+            def answer(self, question, hits):
+                seen.extend(hits)
+                return SimpleNamespace(
+                    answer=SimpleNamespace(
+                        refused=False, summary="ok", claims=[], refusal_reason=None
+                    ),
+                    evidence=[],
+                    used_hits=list(hits),
+                    model="fake",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                )
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"], chunks)
+            ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
+            ctx._retriever = _FakeRetriever(ordered)
+            ctx._embedder = object()
+            ctx._vector = object()
+            ctx._chat = SimpleNamespace(close=lambda: None)
+            ctx._generator = _Generator()
+
+            result = _ask(ctx, question="主要研究什么", paper="Dense X", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert ctx._retriever.calls[0][2] == len(chunks)  # 要了全库，不是 k
+        assert [hit.paper_id for hit in seen] == ["ppr_a", "ppr_a"]
+        assert result.data["paper_id"] == "ppr_a"
+        assert "单篇" in result.content
+
+
+class _FakeKB:
+    """只提供 _ask 走到检索前需要的那几个方法。"""
+
+    def __init__(self, paper_ids, chunks=(), version="kb_test") -> None:
+        self._paper_ids = list(paper_ids)
+        self._chunks = list(chunks)
+        self._version = version
+
+    def list_papers(self):
+        return [{"paper_id": pid} for pid in self._paper_ids]
+
+    def list_kb_versions(self):
+        return [self._version]
+
+    def load_kb(self, version):
+        return version, self._chunks
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeIdentity:
+    def __init__(self, titles) -> None:
+        self._titles = dict(titles)
+
+    def load_metadata(self, ids):
+        return {
+            pid: SimpleNamespace(title=self._titles[pid])
+            for pid in ids
+            if pid in self._titles
+        }
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeRetriever:
+    """按传入顺序原样返回，用来观察 _ask 怎么调用它、怎么过滤。"""
+
+    kb_version = "kb_test"
+
+    def __init__(self, hits) -> None:
+        self._hits = list(hits)
+        self.calls = []
+
+    def retrieve(self, question, *, mode, k):
+        self.calls.append((question, mode, k))
+        return list(self._hits)
+
+
+def _hit(paper_id: str, index: int):
+    return SimpleNamespace(
+        paper_id=paper_id,
+        chunk_id=f"chk_{paper_id}_{index}",
+        citation_label=f"{paper_id} p.1",
+        page_from=1,
+        page_to=1,
+        text="x",
+        score=0.9,
+        rank=index,
+        routes=(),
+        route_ranks=(),
+    )
+
+
+class TestPaperScopedAsk:
+    """针对单篇论文问答：先按标题片段定位，再只在这一篇里取证据。"""
+
+    def test_partial_title_matches_case_insensitively(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _match_papers
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"])
+            ctx._identity = _FakeIdentity(
+                {
+                    "ppr_a": "Lost in the Middle: How Language Models Use Long Contexts",
+                    "ppr_b": "Dense X Retrieval",
+                }
+            )
+            matches = _match_papers(ctx, "  lost IN the middle ")
+        finally:
+            ctx.close()
+
+        assert [pid for pid, _ in matches] == ["ppr_a"]
+
+    def test_unknown_title_lists_what_is_in_the_library(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a"])
+            ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
+            result = _ask(ctx, question="讲了什么", paper="完全不存在")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "Dense X Retrieval" in result.content
+
+    def test_ambiguous_title_asks_for_a_longer_fragment(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"])
+            ctx._identity = _FakeIdentity(
+                {"ppr_a": "RAG for Education", "ppr_b": "RAG in Healthcare"}
+            )
+            result = _ask(ctx, question="讲了什么", paper="RAG")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "2 篇" in result.content
+
+    def test_scoped_ask_retrieves_whole_library_then_filters(self, tmp_path, monkeypatch) -> None:
+        """单篇检索必须"全库排序后过滤"，不能只取 k 条再过滤。
+
+        只取 k 条时，这篇的块可能整体排在别人后面，过滤完一条不剩——
+        看起来像"这篇里没有相关内容"，其实是取数方式错了。
+        """
+        from paper_evidence_qa.agent.tools import _ask
+
+        monkeypatch.setattr(
+            "paper_evidence_qa.retrieval.index_chunks",
+            lambda *a, **kw: SimpleNamespace(is_noop=True, embedded=0),
+        )
+
+        chunks = [
+            SimpleNamespace(paper_id="ppr_a"),
+            SimpleNamespace(paper_id="ppr_a"),
+            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(paper_id="ppr_b"),
+        ]
+        ordered = [_hit("ppr_b", 1), _hit("ppr_a", 2), _hit("ppr_b", 3), _hit("ppr_a", 4)]
+        seen: list = []
+
+        class _Generator:
+            def answer(self, question, hits):
+                seen.extend(hits)
+                return SimpleNamespace(
+                    answer=SimpleNamespace(
+                        refused=False, summary="ok", claims=[], refusal_reason=None
+                    ),
+                    evidence=[],
+                    used_hits=list(hits),
+                    model="fake",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                )
+
+        ctx = context(tmp_path)
+        try:
+            ctx._kb = _FakeKB(["ppr_a", "ppr_b"], chunks)
+            ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
+            ctx._retriever = _FakeRetriever(ordered)
+            ctx._embedder = object()
+            ctx._vector = object()
+            ctx._chat = SimpleNamespace(close=lambda: None)
+            ctx._generator = _Generator()
+
+            result = _ask(ctx, question="主要研究什么", paper="Dense X", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert ctx._retriever.calls[0][2] == len(chunks)  # 要了全库，不是 k
+        assert [hit.paper_id for hit in seen] == ["ppr_a", "ppr_a"]
+        assert result.data["paper_id"] == "ppr_a"
+        assert "单篇" in result.content
