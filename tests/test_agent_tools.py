@@ -362,6 +362,196 @@ class TestSearchOutput:
         assert all(len(line) < 200 for line in table_lines)
 
 
+class TestIngestBackfillsTitle:
+    """入库必须把标题写进身份表，否则"指名提问"永远找不到它。
+
+    2026-12-03 实测：对话里下了篇中文论文，入库回执 20 篇 / 932 块，
+    ``chunks`` 里确实有那 8 块，但 ``paper_identities`` 少一行——于是
+    ``ask_library`` 说"库里没有这篇"，检索又说"已在库中，不给重下"。
+
+    根因不是入库失败，是入库只落了 chunks：命令行路径（``ingest/cli.py``）
+    会 ``extract_metadata`` + ``save_metadata``，工具层路径一步都没有。
+    """
+
+    def _stub_ingest(self, monkeypatch, paper_id: str, path) -> None:
+        """顶替真正的解析入库，只留下"入库完成后"这个状态。"""
+        from paper_evidence_qa.discover.service import IngestOutcome
+
+        outcome = IngestOutcome(
+            version="kb_test",
+            papers=1,
+            chunks=3,
+            files=1,
+            result=SimpleNamespace(
+                papers=[SimpleNamespace(paper_id=paper_id, source_path=str(path))]
+            ),
+        )
+        monkeypatch.setattr(
+            "paper_evidence_qa.agent.tools.ingest_registered", lambda *a, **kw: outcome
+        )
+
+    def _prepared(self, tmp_path):
+        """建好 save_dir 里那份 PDF，并按下载成功后的状态登记 paper_files。"""
+        save = tmp_path / "files"
+        save.mkdir()
+        pdf = save / ("a" * 64 + ".pdf")
+        pdf.write_bytes(b"%PDF-1.4 fake")
+        ctx = ToolContext(tmp_path / "kb.sqlite3", save, notify=lambda message: None)
+        ctx.identity.save_file("ppr_new", sha256="a" * 64, local_path=pdf)
+        return ctx, pdf
+
+    def test_candidate_title_is_written_to_identity(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ingest
+
+        ctx, pdf = self._prepared(tmp_path)
+        try:
+            self._stub_ingest(monkeypatch, "ppr_new", pdf)
+            ctx.last_report = SimpleNamespace(
+                downloaded=[SimpleNamespace(paper_id="ppr_new", file_path=pdf)],
+                items=[
+                    SimpleNamespace(
+                        paper_id="ppr_new", title="深度强化学习在无人驾驶路径规划中的应用"
+                    )
+                ],
+            )
+
+            result = _ingest(ctx)
+            meta = ctx.identity.load_metadata(["ppr_new"])
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert meta["ppr_new"].title == "深度强化学习在无人驾驶路径规划中的应用"
+
+    def test_falls_back_to_pdf_metadata_when_candidate_has_no_title(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """没有候选标题时（历史文件、重启后再入库）退到 PDF 里刮。"""
+        from paper_evidence_qa.agent.tools import _ingest
+
+        ctx, pdf = self._prepared(tmp_path)
+        try:
+            self._stub_ingest(monkeypatch, "ppr_new", pdf)
+            monkeypatch.setattr(
+                "paper_evidence_qa.ingest.metadata.extract_metadata",
+                lambda path: SimpleNamespace(
+                    title="Retrieval-Augmented Generation (RAG)",
+                    authors=["Michael Klesel"],
+                    year=2025,
+                    doi=None,
+                    arxiv_id=None,
+                ),
+            )
+            ctx.last_report = None
+
+            result = _ingest(ctx)
+            meta = ctx.identity.load_metadata(["ppr_new"])
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert meta["ppr_new"].title == "Retrieval-Augmented Generation (RAG)"
+        assert list(meta["ppr_new"].authors) == ["Michael Klesel"]
+
+    def test_candidate_title_wins_over_pdf_header(self, tmp_path, monkeypatch) -> None:
+        """中文期刊 PDF 的 /Title 常是页眉，不能盖掉检索候选给的真标题。
+
+        ``ppr_f7b86f20…`` 实测刮出来是"智能城市应用·2025 第8卷 第4期"，
+        拿它当标题等于给这篇论文改名，比没有标题更难查。
+        """
+        from paper_evidence_qa.agent.tools import _ingest
+
+        ctx, pdf = self._prepared(tmp_path)
+        try:
+            self._stub_ingest(monkeypatch, "ppr_new", pdf)
+            monkeypatch.setattr(
+                "paper_evidence_qa.ingest.metadata.extract_metadata",
+                lambda path: SimpleNamespace(
+                    title="智能城市应用·2025 第8卷 第4期",
+                    authors=[],
+                    year=None,
+                    doi=None,
+                    arxiv_id=None,
+                ),
+            )
+            ctx.last_report = SimpleNamespace(
+                downloaded=[SimpleNamespace(paper_id="ppr_new", file_path=pdf)],
+                items=[
+                    SimpleNamespace(
+                        paper_id="ppr_new", title="深度强化学习在无人驾驶路径规划中的应用"
+                    )
+                ],
+            )
+
+            _ingest(ctx)
+            meta = ctx.identity.load_metadata(["ppr_new"])
+        finally:
+            ctx.close()
+
+        assert meta["ppr_new"].title == "深度强化学习在无人驾驶路径规划中的应用"
+
+    def test_pdf_header_is_not_taken_as_title(self, tmp_path, monkeypatch) -> None:
+        """刮出的是页眉时不写标题，但作者年份照样留。
+
+        造一个假标题比空着更坏：按它搜得到，搜到了内容却对不上，
+        同期刊的几篇还会互相混淆。作者和年份是可靠的，没必要一起丢。
+        """
+        from paper_evidence_qa.agent.tools import _ingest
+
+        ctx, pdf = self._prepared(tmp_path)
+        try:
+            self._stub_ingest(monkeypatch, "ppr_new", pdf)
+            monkeypatch.setattr(
+                "paper_evidence_qa.ingest.metadata.extract_metadata",
+                lambda path: SimpleNamespace(
+                    title="智能城市应用·2025 第8卷 第4期",
+                    authors=["陈江涛"],
+                    year=2025,
+                    doi=None,
+                    arxiv_id=None,
+                ),
+            )
+            ctx.last_report = None
+
+            _ingest(ctx)
+            meta = ctx.identity.load_metadata(["ppr_new"])
+        finally:
+            ctx.close()
+
+        assert not meta["ppr_new"].title
+        assert list(meta["ppr_new"].authors) == ["陈江涛"]
+        assert meta["ppr_new"].year == 2025
+
+    def test_existing_title_is_not_overwritten(self, tmp_path, monkeypatch) -> None:
+        """重复入库整批时，已入过库的论文不该被 PDF 里的脏标题洗掉。"""
+        from paper_evidence_qa.agent.tools import _ingest
+
+        ctx, pdf = self._prepared(tmp_path)
+        try:
+            ctx.identity.save_metadata(
+                "ppr_new", title="Dense X Retrieval", authors=["Tong Chen"], year=2023
+            )
+            self._stub_ingest(monkeypatch, "ppr_new", pdf)
+            monkeypatch.setattr(
+                "paper_evidence_qa.ingest.metadata.extract_metadata",
+                lambda path: SimpleNamespace(
+                    title="页眉文字",
+                    authors=[],
+                    year=None,
+                    doi=None,
+                    arxiv_id=None,
+                ),
+            )
+            ctx.last_report = None
+
+            _ingest(ctx)
+            meta = ctx.identity.load_metadata(["ppr_new"])
+        finally:
+            ctx.close()
+
+        assert meta["ppr_new"].title == "Dense X Retrieval"
+
+
 class TestStatus:
     def test_empty_library_says_how_to_start(self, tmp_path) -> None:
         from paper_evidence_qa.agent.tools import _status

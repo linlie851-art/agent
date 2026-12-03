@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -618,6 +619,89 @@ def _download(ctx: ToolContext, **arguments: Any) -> ToolResult:
     )
 
 
+_JOURNAL_HEADER = re.compile(r"第\s*\d+\s*卷|Vol\.?\s*\d+\s*,?\s*No\.?\s*\d+")
+
+
+def _looks_like_journal_header(title: str) -> bool:
+    """判断这个标题其实是期刊页眉。
+
+    中文期刊 PDF 的 ``/Title`` 经常是整页页眉，实测某篇刮出
+    "智能城市应用·2025 第8卷 第4期"——含卷期号、不含论文名。
+    这种假标题写进去比空着更坏：按它搜能搜到，搜到了又对不上内容，
+    同一个期刊的几篇还会互相混淆。
+    """
+    return bool(_JOURNAL_HEADER.search(title))
+
+
+def _candidate_titles(report: Any) -> dict[str, str]:
+    """本次检索候选的「paper_id → 标题」。
+
+    候选标题比 PDF 元数据可靠得多：中文期刊 PDF 的 ``/Title`` 常常是页眉
+    （实测某篇刮出"智能城市应用·2025 第8卷 第4期"），拿它当标题比没有更难查。
+    """
+    if report is None:
+        return {}
+    titles: dict[str, str] = {}
+    for item in getattr(report, "items", ()):
+        paper_id = getattr(item, "paper_id", None)
+        title = (getattr(item, "title", "") or "").strip()
+        if paper_id and title:
+            titles[paper_id] = title
+    return titles
+
+
+def _backfill_identities(ctx: ToolContext, outcome: Any) -> int:
+    """给刚入库的论文补标题，返回补了几篇。
+
+    入库只产出 ``chunks``，标题住在 ``paper_identities`` 里。少这一步，
+    这篇论文会"有正文、能检索、但按标题点不到"——``ask_library(paper=…)``
+    直接答"库里没有这篇"（实测 2026-12-03，因此误判成入库失败）。
+
+    标题来源按可靠度排序：本次候选 > PDF 元数据。已有标题一律不覆盖，
+    否则整批重入库时，PDF 里的页眉会把之前取对的标题洗掉。
+    """
+    result = getattr(outcome, "result", None)
+    papers = list(getattr(result, "papers", ()) if result is not None else ())
+    if not papers:
+        return 0
+
+    from paper_evidence_qa.ingest.metadata import extract_metadata
+
+    candidates = _candidate_titles(ctx.last_report)
+    known = ctx.identity.load_metadata([paper.paper_id for paper in papers])
+    filled = 0
+    for paper in papers:
+        existing = known.get(paper.paper_id)
+        if existing is not None and existing.title:
+            continue
+
+        title = candidates.get(paper.paper_id)
+        authors: Sequence[str] = ()
+        year = doi = arxiv_id = None
+        if not title:
+            try:
+                meta = extract_metadata(paper.source_path)
+            except Exception:  # 刮元数据失败不该让已经成功的入库跟着报错
+                continue
+            title, authors, year = meta.title, meta.authors, meta.year
+            doi, arxiv_id = meta.doi, meta.arxiv_id
+            if title and _looks_like_journal_header(title):
+                title = None  # 页眉不是标题；宁可空着，也不要造一个查得到但不对的
+        if not title and not authors and year is None:
+            continue
+
+        ctx.identity.save_metadata(
+            paper.paper_id,
+            title=title,
+            authors=authors,
+            year=year,
+            doi=doi,
+            arxiv_id=arxiv_id,
+        )
+        filled += 1
+    return filled
+
+
 def _ingest(ctx: ToolContext, **arguments: Any) -> ToolResult:
     chunk_size = _integer(
         arguments, "chunk_size", default=ctx.chunk_size, minimum=100, maximum=8000
@@ -653,6 +737,7 @@ def _ingest(ctx: ToolContext, **arguments: Any) -> ToolResult:
         )
 
     ctx.notify(f"[入库] 新版本 {outcome.version}：{outcome.papers} 篇 / {outcome.chunks} 块")
+    titles_filled = _backfill_identities(ctx, outcome)
     lines = [
         f"入库完成：{outcome.papers} 篇 / {outcome.chunks} 块，新版本 {outcome.version}。",
         f"（累积建版：本批下载 {len(downloaded)} 篇 + save_dir 里已登记的其余 PDF 一起重解析）",
@@ -675,6 +760,7 @@ def _ingest(ctx: ToolContext, **arguments: Any) -> ToolResult:
             "chunks": outcome.chunks,
             "files": outcome.files,
             "missing": list(outcome.missing),
+            "titles_filled": titles_filled,
         },
     )
 
