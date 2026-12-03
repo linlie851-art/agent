@@ -189,9 +189,9 @@ def _footnote(turn: AgentTurn) -> str:
 
 
 def _banner(ctx: ToolContext, agent: ChatAgent) -> None:
-    print("科研文献搜集与证据问答 Agent —— 直接说话，我来决定调哪个工具")
-    print(f"  知识库 {ctx.db}   下载目录 {ctx.save_dir}   模型 {agent.model_name}")
-    print(f"  工具：{', '.join(agent.tool_names)}")
+    print("科研文献搜集与证据问答 Agent")
+    print(f"下载目录 {ctx.save_dir}   模型 {agent.model_name}")
+    print(f"工具：{', '.join(agent.tool_names)}")
     print("  /help 看命令，/exit 退出")
 
 

@@ -103,9 +103,10 @@ python -m paper_evidence_qa.chat "找几篇讲 chunk size 对检索影响的论�
 
 ```
 你 > 找 5 篇讲 late chunking 的论文
-    ← 调 search_papers，列出带编号的候选（年份/引用数/能否下载及原因）
+    ← 调 search_papers，只列可下载的候选（编号 1..N 连续、年份、引用数、标题），
+      不可下载的压成一行原因分布
 你 > 第 3 篇那篇原始的，下下来
-    ← 调 download_papers，按编号下（只对最近一次检索有效）
+    ← 调 download_papers，按上表编号下（只对最近一次检索有效）
 你 > 入库，然后用它们说说 late chunking 到底解决什么问题
     ← 调 ingest_papers 建版，再调 ask_library 带 [n] 引用回答
 ```

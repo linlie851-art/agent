@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from paper_evidence_qa.agent.tools import (
@@ -232,7 +234,60 @@ class TestSearchSnapshot:
 class TestSearchOutput:
     """工具返回值就是模型输入。写得太省，模型会回头问一遍，白烧一轮 token。"""
 
-    def test_table_has_index_year_citations_and_blocker(self, tmp_path, monkeypatch) -> None:
+    def test_default_table_lists_only_downloadable(self, tmp_path, monkeypatch) -> None:
+        """默认表只留可下载的，且编号从 1 连续——用户看到的数字必须就是下载句柄。"""
+        from paper_evidence_qa.agent import tools as tools_module
+
+        views = [
+            view(1, title="可下的第一篇"),
+            view(4, title="下不了的", blocker=BlockerCode.LICENSE_NOT_ALLOWED),
+            view(5, title="可下的第二篇"),
+        ]
+        monkeypatch.setattr(tools_module, "run_discovery", lambda *a, **kw: run_with(views))
+
+        ctx = context(tmp_path)
+        try:
+            result = tools_module._search(ctx, query="chunk size")
+            shown = list(ctx.last_run.views)
+        finally:
+            ctx.close()
+
+        body = result.content
+        assert "可下的第一篇" in body and "可下的第二篇" in body
+        assert "下不了的" not in body
+        assert "许可证不在允许清单 1" in body  # 不可下载的压成一行原因分布
+        table = [line for line in body.splitlines() if "|" in line]
+        assert [line.split("|")[0].strip() for line in table[1:]] == ["1", "2"]
+        assert [v.index for v in shown] == [1, 2]
+        assert [v.title for v in shown] == ["可下的第一篇", "可下的第二篇"]
+
+    def test_reindex_keeps_views_and_kept_aligned(self) -> None:
+        """重编号后，编号 2 必须同时指向第二篇的视图与它自己的原始候选。
+
+        只改 views 不改 kept，``candidates_by_index`` 会拿第 2 个候选的 URL 配
+        第 2 个视图的标题——下载下来的是另一篇论文，而且日志看不出异常。
+        """
+        from paper_evidence_qa.agent.tools import _reindex
+
+        views = [
+            view(1, title="A"),
+            view(4, title="B", blocker=BlockerCode.MISSING_OA_URL),
+            view(5, title="C"),
+        ]
+        sentinels = [SimpleNamespace(candidate=f"cand-{v.title}") for v in views]
+        run = run_with(views)
+        run.kept = sentinels
+
+        shown = _reindex(run, include_blocked=False)
+
+        assert [v.index for v in shown.views] == [1, 2]
+        assert [v.title for v in shown.views] == ["A", "C"]
+        candidates = shown.candidates_by_index
+        # 错位的实现会给出 cand-B：编号 2 的标题是 C，URL 却来自 B
+        assert candidates[1] == "cand-A"
+        assert candidates[2] == "cand-C"
+
+    def test_include_blocked_lists_everything_with_reason(self, tmp_path, monkeypatch) -> None:
         from paper_evidence_qa.agent import tools as tools_module
 
         target = CandidateView(
@@ -250,7 +305,7 @@ class TestSearchOutput:
 
         ctx = context(tmp_path)
         try:
-            result = tools_module._search(ctx, query="chunk size")
+            result = tools_module._search(ctx, query="chunk size", include_blocked=True)
         finally:
             ctx.close()
 
@@ -260,6 +315,29 @@ class TestSearchOutput:
         # 只说"许可证不在允许清单"模型无法解释，要带上依据
         assert "cc-by-nd" in body
         assert result.data["views"][0]["blocker_detail"].startswith("license")
+
+    def test_all_blocked_still_explains_why(self, tmp_path, monkeypatch) -> None:
+        """一篇都下不了时不能只回"没有结果"，否则模型只能让用户再搜一次。"""
+        from paper_evidence_qa.agent import tools as tools_module
+
+        monkeypatch.setattr(
+            tools_module,
+            "run_discovery",
+            lambda *a, **kw: run_with(
+                [view(1, blocker=BlockerCode.MISSING_OA_URL)]
+            ),
+        )
+
+        ctx = context(tmp_path)
+        try:
+            result = tools_module._search(ctx, query="x")
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert "没有可下载" in result.content
+        assert "没有开放获取链接 1" in result.content
+        assert "include_blocked" in result.content
 
     def test_long_detail_is_truncated_to_one_line(self, tmp_path, monkeypatch) -> None:
         from paper_evidence_qa.agent import tools as tools_module
@@ -275,11 +353,12 @@ class TestSearchOutput:
 
         ctx = context(tmp_path)
         try:
-            result = tools_module._search(ctx, query="x")
+            result = tools_module._search(ctx, query="x", include_blocked=True)
         finally:
             ctx.close()
 
         table_lines = [line for line in result.content.splitlines() if "|" in line]
+        assert table_lines
         assert all(len(line) < 200 for line in table_lines)
 
 

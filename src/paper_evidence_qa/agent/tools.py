@@ -23,12 +23,13 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from paper_evidence_qa.discover.batch import BatchReport, ItemStatus, run_batch
 from paper_evidence_qa.discover.select import SelectionError, parse_selection
+from paper_evidence_qa.discover.view import BLOCKER_LABELS, summarize_blockers
 from paper_evidence_qa.discover.service import (
     USER_AGENT,
     DiscoveryRun,
@@ -362,10 +363,56 @@ def _status(ctx: ToolContext) -> ToolResult:
     )
 
 
+def _reindex(run: DiscoveryRun, *, include_blocked: bool) -> DiscoveryRun:
+    """压成"可下载候选、编号从 1 连续"的展示快照。
+
+    为什么重编号必须在工具层做，而不是让模型在回答里重排：编号是下载句柄。
+    用户看到"第 2 篇"，下一轮模型就传 ``indices=[2]``，而 ``download_papers``
+    认的是快照里的编号——如果工具给的是 1、4、5、6，模型转述成 1、2、3、4，
+    那"第 2 篇"就会下到原来第 4 篇。这类错误在日志里长得像"用户自己选错了"。
+
+    ``kept`` 必须跟着 views 一起过滤并保持同序：``candidates_by_index`` 是按
+    ``zip(views, kept)`` 取原始候选的。只改 views 会让编号指向别人的 PDF。
+    """
+    if len(run.kept) != len(run.views):
+        # 正常路径下 views 由 kept 生成，两者等长。不等长只出现在手工拼装的
+        # 测试快照里；此时不保留候选数据，让下载明确失败，而不是错位下错文件。
+        visible = [v for v in run.views if include_blocked or v.can_download]
+        return replace(
+            run,
+            views=[replace(view, index=n) for n, view in enumerate(visible, start=1)],
+            kept=[],
+        )
+
+    pairs = [
+        (view, kept)
+        for view, kept in zip(run.views, run.kept)
+        if include_blocked or view.can_download
+    ]
+    views = [
+        replace(view, index=number) for number, (view, _) in enumerate(pairs, start=1)
+    ]
+    return replace(run, views=views, kept=[kept for _, kept in pairs])
+
+
+def _blocked_note(run: DiscoveryRun) -> str:
+    """不可下载的原因分布，一行说完。默认表格只列可下载的，但"为什么下不了"
+    是用户最常追问的一句——不给分布，模型只能说"工具没给"。"""
+    counts = summarize_blockers(run.views)
+    if not counts:
+        return ""
+    total = sum(count for _, count in counts)
+    parts = "、".join(
+        f"{BLOCKER_LABELS.get(code, code.value)} {count}" for code, count in counts
+    )
+    return f"另有 {total} 篇不可下载：{parts}。"
+
+
 def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
     query = _text(arguments, "query")
     limit = _integer(arguments, "limit", default=20, minimum=1, maximum=MAX_SEARCH_LIMIT)
     oa_only = bool(arguments.get("oa_only", False))
+    include_blocked = bool(arguments.get("include_blocked", False))
 
     ctx.notify(f"[检索] 「{query}」…")
     run = run_discovery(
@@ -380,7 +427,6 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
         identity=ctx.identity,
         kb=ctx.kb,
     )
-    ctx.last_run = run  # 新快照 → 上一轮的序号立即作废
 
     if not run.views:
         warnings = "；".join(run.warnings) if run.warnings else "上游没返回候选"
@@ -389,22 +435,70 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
             query=query,
         )
 
-    lines = [run.summary_line(), ""]
-    lines.append("编号 | 年 | 引用 | 能否下载 | 标题")
-    for view in run.views:
-        reason = _blocker_label(view) if not view.can_download else "可下"
-        if view.blocker_detail:
-            # 只说"许可证不在允许清单"不够：模型会回一句"工具没给具体是哪条"，
-            # 用户还得自己再查一遍。带上依据，它就能解释到底卡在哪。
-            reason += f"（{_short(view.blocker_detail, 26)}）"
-        citations = view.citation_count if view.citation_count is not None else "?"
+    shown = _reindex(run, include_blocked=include_blocked)
+    ctx.last_run = shown  # 新快照 → 上一轮的序号立即作废
+
+    head = (
+        f"候选 {run.candidate_count} 条 → 去重 {len(run.merged)} 篇"
+        f"（身份复用 {run.reused} 篇）→ 版本族 {len(run.families)} 个 → "
+    )
+    head += (
+        f"展示 {len(shown.views)} 篇（含不可下载）"
+        if include_blocked
+        else f"可下载 {len(shown.views)} 篇"
+    )
+    lines = [head, ""]
+
+    if not shown.views:
+        # 一篇都下不了：仍要给出原因分布，否则模型只能回一句"没有结果"
+        lines.append("本次候选里没有可下载的论文。")
+        note = _blocked_note(run)
+        if note:
+            lines.append(note)
         lines.append(
-            f"{view.index:>3} | {view.year or '?'} | {citations} | {reason} | {view.title[:64]}"
+            "可以换检索词，或调 search_papers 并传 include_blocked=true 看全部候选和各自原因。"
         )
+        return ToolResult(
+            True,
+            "\n".join(lines),
+            {
+                "query": query,
+                "candidates": run.candidate_count,
+                "shown": 0,
+                "downloadable": [],
+                "in_library": [],
+                "views": [],
+            },
+        )
+
+    if include_blocked:
+        lines.append("编号 | 年 | 引用 | 能否下载 | 标题")
+    else:
+        lines.append("编号 | 年 | 引用 | 标题")
+    for view in shown.views:
+        citations = view.citation_count if view.citation_count is not None else "?"
+        cells = [f"{view.index:>3}", str(view.year or "?"), str(citations)]
+        if include_blocked:
+            reason = _blocker_label(view)
+            if view.blocker_detail:
+                # 只说"许可证不在允许清单"不够：模型会回一句"工具没给具体是哪条"。
+                reason += f"（{_short(view.blocker_detail, 26)}）"
+            cells.append(reason)
+        cells.append(_short(view.title, 80))
+        lines.append(" | ".join(cells))
+
+    if not include_blocked:
+        note = _blocked_note(run)
+        if note:
+            lines.append("")
+            lines.append(
+                note + "需要明细时调 search_papers 并传 include_blocked=true 重新检索。"
+            )
+
     lines.append("")
     lines.append(
-        "注意：编号只对**本次检索**有效，换一次检索就重新编号。"
-        "要下载就调 download_papers 并传这里的编号。"
+        "这张表请原样贴给用户：不要加粗、不要改写成 - 列表、不要重排或重新编号。"
+        "编号只对本次检索有效，换一次检索就重新编号；要下载就调 download_papers 传这里的编号。"
     )
 
     return ToolResult(
@@ -413,9 +507,9 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
         {
             "query": query,
             "candidates": run.candidate_count,
-            "shown": len(run.views),
-            "downloadable": [v.index for v in run.downloadable],
-            "in_library": [v.index for v in run.in_library],
+            "shown": len(shown.views),
+            "downloadable": [v.index for v in shown.views if v.can_download],
+            "in_library": [v.index for v in shown.views if v.in_library],
             "views": [
                 {
                     "index": v.index,
@@ -428,7 +522,7 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
                     "blocker_detail": v.blocker_detail,
                     "in_library": v.in_library,
                 }
-                for v in run.views
+                for v in shown.views
             ],
         },
     )
@@ -710,8 +804,9 @@ SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过�
 - library_status：查看库里有多少论文
 
 工作原则：
-1. **先看再动**。用户说"帮我找论文"，就先 search_papers 并**把候选列表讲给用户看**，
-   不要不问就下载。
+1. **先看再动**。用户说"帮我找论文"，就先 search_papers，然后把返回的候选表**原样贴出来**，
+   不要不问就下载。不要加粗、不要改写成 - 列表、不要重排或重新编号——编号是下载句柄，
+   改一位就会下错论文。表后面最多补一两句你自己的判断（哪篇值得看、为什么）。
 2. **不要在文字里再问一遍"要不要下"**。download_papers / ingest_papers 在命令行里
    会自己弹确认（用户按 y/n），你再问一次只会让对话卡在原地。用户说了"下"就调工具。
 3. **不要编造**。论文标题、编号、数字都只能来自工具返回值。工具没给的，就说没有。
@@ -719,7 +814,8 @@ SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过�
    它说拒答就是证据不足，不要自己补答案。
 5. **注意耗时**。入库后第一次检索要给全部块编码，可能十几分钟；
    提前告诉用户，别让它以为卡住。
-6. 用中文回答，简洁直接。不要复述工具返回的整张表，挑关键的说。
+6. 用中文回答，简洁直接。候选表之外的说明控制在两句内。用户问"某篇为什么下不了"时，
+   再调 search_papers 并传 include_blocked=true，别靠猜。
 """
 
 
@@ -740,8 +836,8 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
             name="search_papers",
             description=(
                 "在线检索学术论文候选（arXiv/OpenAlex/Crossref/Semantic Scholar）。"
-                "返回带编号的列表：年份、引用数、能否下载及原因、标题。"
-                "不下载任何文件。编号只对本次检索有效。"
+                "默认只返回**可下载**的候选，编号从 1 连续编号，列出年份、引用数、标题。"
+                "可以原样贴给用户。不下载任何文件。编号只对本次检索有效。"
             ),
             parameters={
                 "type": "object",
@@ -757,6 +853,13 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
                     "oa_only": {
                         "type": "boolean",
                         "description": "只保留开放获取的候选，默认 false",
+                    },
+                    "include_blocked": {
+                        "type": "boolean",
+                        "description": (
+                            "默认 false：只列可下载的。"
+                            "用户问'为什么某篇下不了'时传 true，才会列出不可下载的及其具体原因。"
+                        ),
                     },
                 },
                 "required": ["query"],
