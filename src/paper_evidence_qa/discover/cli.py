@@ -228,9 +228,9 @@ def _save_identities(
     没下的论文下次仍会派生出一模一样的 ``paper_id``（``derive_paper_id`` 是
     确定性函数），所以放弃写入不损失 ID 稳定性。
 
-    已在库的论文顺带补作者与年份：老记录可能是早期版本写进去的，只有标题。
-    这类修复**只 UPDATE 已有行**（``save_metadata`` 用 COALESCE，不会覆盖非空值），
-    不会凭空造出身份记录。
+    已在库的论文顺带补作者与年份：``save_identities`` 只作用于本次下载的论文，
+    而老记录可能是早期版本写进去的（只有标题）。这类修复**只 UPDATE 已有行**
+    （``save_metadata`` 用 COALESCE，不会覆盖非空值），不会凭空造出身份记录。
     """
     if identity is None:
         return
@@ -272,11 +272,6 @@ def _save_identities(
             ]
 
     identity.save_identities(kept_papers, paper_id_map=paper_ids, group_ids=group_of)
-    # 作者与年份只有 M4 合并后的 PaperRecord 里才有（DOI/标题在 save_identities 里已写）。
-    # 不补这两个字段，M8 的 citation_label 会退化成"标题 p.3"，读者无法判断是谁写的。
-    for paper in kept_papers:
-        final_id = paper_ids.get(paper.paper_id, paper.paper_id)
-        identity.save_metadata(final_id, authors=paper.authors, year=paper.year)
     if kept_families:
         identity.save_version_groups(kept_families, resolved_ids=resolved_groups)
 
