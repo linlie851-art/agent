@@ -1,0 +1,845 @@
+"""工具注册表：把已有能力包成模型可以自己调用的动作。
+
+## 为什么工具层不直接调命令行
+
+命令行的参数是人设计的（``--pick`` ``--title`` ``--ingest-only``），而模型只会
+说"我要检索什么、我要下第几篇"。中间必须有一层把**语义参数**翻成**调用**。
+这一层如果让模型直接传 ``paper_id`` 或文件路径，它一定会编——编出来的 ID 长得
+和真的一样，下载失败时看起来像网络问题。所以红线是：
+
+    模型只给语义（检索词、序号、标题片段），标识（paper_id / URL / 路径）
+    一律由代码从**它自己上一轮拿到的结果**里查出。
+
+## 工具返回值是 prompt 的一部分
+
+实测（2026-12-03）：检索工具只返回 ``{"candidates": 20, "downloadable": 11}`` 时，
+模型回了一句"工具没给我标题和年份，我没法列清单"，然后又要再调一次。
+返回得太省 = 多烧一轮 token。所以每个工具的 ``content`` 都按"模型看完能直接
+做下一步决定"来写，而不是按"人能看懂"。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from paper_evidence_qa.discover.batch import BatchReport, ItemStatus, run_batch
+from paper_evidence_qa.discover.select import SelectionError, parse_selection
+from paper_evidence_qa.discover.service import (
+    USER_AGENT,
+    DiscoveryRun,
+    ingest_registered,
+    run_discovery,
+)
+from paper_evidence_qa.generation.chat import ToolCall, ToolSpec
+
+MAX_DOWNLOAD_PER_CALL = 10
+"""单次下载上限。模型容易"把能下的全下了"，而 20 篇要编码 15 分钟。
+超过就让它分批，比事后解释为什么卡住容易得多。"""
+
+MAX_SEARCH_LIMIT = 50
+
+
+class ToolArgumentError(ValueError):
+    """模型给的参数不合法。会被 ``ToolRegistry.execute`` 转成一句回灌给模型的话。"""
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """一次工具执行的结果。
+
+    ``content`` 是**给模型看的**文本，``data`` 是给代码用的结构化结果。
+    两者不合并：把 JSON 直接丢给模型会浪费 token，把自然语言留给代码又没法用。
+    """
+
+    ok: bool
+    content: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def failure(cls, message: str, **data: Any) -> "ToolResult":
+        return cls(False, message, data)
+
+
+@dataclass(frozen=True)
+class Tool:
+    """一个有行为的工具：``ToolSpec`` 是它的说明书，``handler`` 是它的手。"""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: Callable[..., ToolResult]
+
+    def to_spec(self) -> ToolSpec:
+        return ToolSpec(self.name, self.description, self.parameters)
+
+
+class ToolRegistry:
+    """工具集合 + 统一的调用入口。
+
+    所有可能出错的地方都在 ``execute`` 收口：名字不认识、参数不是合法 JSON、
+    handler 自己抛异常——一律变成 ``ToolResult`` 回灌给模型。**绝不让异常穿过
+    这一层**：一个工具的 bug 不该让整轮对话崩掉，模型通常能看懂错误并换个做法。
+    """
+
+    def __init__(self, tools: Sequence[Tool]) -> None:
+        self._tools = {tool.name: tool for tool in tools}
+
+    def specs(self) -> list[ToolSpec]:
+        return [tool.to_spec() for tool in self._tools.values()]
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def execute(self, call: ToolCall) -> ToolResult:
+        if call.parse_error:
+            return ToolResult.failure(
+                f"调用 {call.name} 的参数不合法：{call.parse_error}。"
+                f"原始参数：{call.raw_arguments[:200]}",
+                tool=call.name,
+            )
+
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return ToolResult.failure(
+                f"没有名为 {call.name} 的工具。可用的是：{', '.join(self._tools)}",
+                tool=call.name,
+            )
+
+        try:
+            # handler 普遍用 **kwargs 接收参数，拼错的参数名会被静默吞掉——
+            # 于是模型收到"缺少必填 query"，而它明明是写成了 querry。
+            # 在进 handler 之前先把名字对上，报错才指得准。
+            allowed = set(tool.parameters.get("properties", {}))
+            unknown = sorted(set(call.arguments) - allowed)
+            if unknown:
+                return ToolResult.failure(
+                    f"{call.name} 不认识参数 {unknown}。可用参数：{sorted(allowed)}"
+                    + (f"（必填：{tool.parameters['required']}）" if tool.parameters.get("required") else ""),
+                    tool=call.name,
+                )
+            return tool.handler(**call.arguments)
+        except ToolArgumentError as exc:
+            return ToolResult.failure(f"{call.name} 参数有误：{exc}", tool=call.name)
+        except TypeError as exc:
+            # 模型给了 schema 里没有的参数名，或漏了必填项
+            return ToolResult.failure(
+                f"{call.name} 的参数对不上：{exc}。"
+                f"该工具接受：{sorted(tool.parameters.get('properties', {}))}",
+                tool=call.name,
+            )
+        except Exception as exc:  # noqa: BLE001 — 工具边界，单点故障不得扩散
+            return ToolResult.failure(
+                f"{call.name} 执行失败：{type(exc).__name__}: {exc}", tool=call.name
+            )
+
+
+# ---------------------------------------------------------------- 参数解析
+
+
+def _text(
+    arguments: dict[str, Any],
+    name: str,
+    *,
+    required: bool = True,
+    default: str | None = None,
+    max_chars: int = 400,
+) -> str | None:
+    value = arguments.get(name, default)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise ToolArgumentError(f"缺少必填参数 {name}")
+        return default
+    if not isinstance(value, str):
+        value = str(value)
+    text = value.strip()
+    if len(text) > max_chars:
+        raise ToolArgumentError(f"{name} 过长（{len(text)} 字符），请精简到 {max_chars} 以内")
+    return text
+
+
+def _integer(
+    arguments: dict[str, Any],
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """把模型给的数字收敛成合法整数。
+
+    模型经常把 ``20`` 写成 ``"20"`` 或 ``20.0``；直接 ``int()`` 会在字符串上报错，
+    而这类"格式差异"不该算用户的错，能理解就理解。``True`` 例外——它会被
+    ``int()`` 悄悄变成 1，必须挡掉。
+    """
+    raw = arguments.get(name, default)
+    if isinstance(raw, bool):
+        raise ToolArgumentError(f"{name} 应为整数，收到布尔值 {raw}")
+    try:
+        number = int(float(str(raw).strip()))
+    except (TypeError, ValueError) as exc:
+        raise ToolArgumentError(f"{name} 应为整数，收到 {raw!r}") from exc
+    if number < minimum or number > maximum:
+        raise ToolArgumentError(f"{name} 应在 {minimum}~{maximum} 之间，收到 {number}")
+    return number
+
+
+def _indices(arguments: dict[str, Any], *, count: int) -> list[int]:
+    """解析序号。接受 ``[3, 5]``、``["3", "5"]``、``"3,5"``、``"3-5"`` 四种写法。"""
+    raw = arguments.get("indices")
+    if raw is None:
+        raise ToolArgumentError("缺少 indices：要下载第几篇，如 [3, 5] 或 \"3,5\"")
+
+    if isinstance(raw, str):
+        try:
+            return list(parse_selection(raw, count=count))
+        except SelectionError as exc:
+            raise ToolArgumentError(str(exc)) from exc
+
+    if isinstance(raw, (list, tuple)):
+        numbers: list[int] = []
+        for item in raw:
+            if isinstance(item, bool):
+                raise ToolArgumentError(f"序号不能是布尔值：{item!r}")
+            try:
+                numbers.append(int(float(str(item).strip())))
+            except (TypeError, ValueError) as exc:
+                raise ToolArgumentError(f"序号应为整数，收到 {item!r}") from exc
+        if not numbers:
+            raise ToolArgumentError("indices 为空，不知道要下哪几篇")
+        bad = [n for n in numbers if n < 1 or n > count]
+        if bad:
+            raise ToolArgumentError(
+                f"序号超出范围：{bad}（本次检索共 {count} 篇，编号 1~{count}）"
+            )
+        # 去重保序：同一篇重复给不该下两遍
+        seen: set[int] = set()
+        ordered = [n for n in numbers if not (n in seen or seen.add(n))]
+        return ordered
+
+    raise ToolArgumentError(f"indices 应为数组或字符串，收到 {type(raw).__name__}")
+
+
+# ---------------------------------------------------------------- 运行上下文
+
+
+class ToolContext:
+    """工具执行期间共享的状态：库路径、上一轮检索快照、惰性打开的重资源。
+
+    检索快照是**关键不变式**：``download_papers`` 的序号只能指向最近一次
+    ``search_papers`` 的结果。序号是"这一次列表里的位置"，不是论文的标识——
+    上一次运行的第 4 篇，这一次可能是另一篇论文（引用数大量并列会让排序漂）。
+    快照没变，序号就稳定；快照一换，旧序号必须作废。
+    """
+
+    def __init__(
+        self,
+        db: str | Path,
+        save_dir: str | Path = Path("data/files"),
+        *,
+        mailto: str | None = None,
+        chunk_size: int = 1200,
+        chunk_overlap: int = 150,
+        mode: str = "hybrid",
+        k: int = 10,
+        attempts: int = 2,
+        timeout: float = 60.0,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
+        self.db = str(db)
+        self.save_dir = Path(save_dir)
+        self.mailto = mailto
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+        self.mode = mode
+        self.k = k
+        self.attempts = attempts
+        self.timeout = timeout
+        self._notify = notify or (lambda message: print(message, file=sys.stderr))
+
+        self.last_run: DiscoveryRun | None = None
+        self.last_report: BatchReport | None = None
+        self.downloaded_indices: set[int] = set()
+
+        self._identity: Any = None
+        self._kb: Any = None
+        self._answers: Any = None
+        self._vector: Any = None
+        self._embedder: Any = None
+        self._retriever: Any = None
+        self._generator: Any = None
+        self._chat: Any = None
+
+    # ---------- 惰性资源 ----------
+
+    def notify(self, message: str) -> None:
+        self._notify(message)
+
+    @property
+    def identity(self) -> Any:
+        if self._identity is None:
+            from paper_evidence_qa.storage.identity_store import IdentityStore
+
+            self._identity = IdentityStore(self.db)
+        return self._identity
+
+    @property
+    def kb(self) -> Any:
+        if self._kb is None:
+            from paper_evidence_qa.storage.kb_store import KBStore
+
+            self._kb = KBStore(self.db)
+        return self._kb
+
+    def latest_version(self) -> str | None:
+        versions = self.kb.list_kb_versions()
+        return versions[-1] if versions else None
+
+    def close(self) -> None:
+        for name in ("_answers", "_vector", "_kb", "_identity"):
+            item = getattr(self, name)
+            if item is not None:
+                try:
+                    item.close()
+                except Exception:  # noqa: BLE001 — 关闭失败不该掩盖真正的错误
+                    pass
+                setattr(self, name, None)
+        if self._chat is not None:
+            try:
+                self._chat.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._chat = None
+
+
+# ---------------------------------------------------------------- 五个工具
+
+
+def _status(ctx: ToolContext) -> ToolResult:
+    version = ctx.latest_version()
+    if version is None:
+        return ToolResult(
+            True,
+            "本地知识库还是空的：没有入库任何论文。可以先用 search_papers 找论文，"
+            "再 download_papers 下载，最后 ingest_papers 入库。",
+            {"papers": 0, "chunks": 0, "kb_version": None},
+        )
+
+    papers = ctx.kb.list_papers()
+    _, chunks = ctx.kb.load_kb(version)
+    files = len(ctx.identity.load_files())
+    # 标题在身份表里，不在 papers 表——papers 只记哈希/页数/块数。
+    # 不 join 的话清单会长这样："ppr_09c2ef55257d6200"，模型没法转述给人。
+    meta = ctx.identity.load_metadata([row["paper_id"] for row in papers])
+    titles = []
+    for row in papers[:15]:
+        info = meta.get(row["paper_id"])
+        name = (info.title if info and info.title else None) or row["paper_id"]
+        year = f" ({info.year})" if info and info.year else ""
+        titles.append(f"  - {name[:70]}{year}")
+    more = f"\n  …另有 {len(papers) - 15} 篇" if len(papers) > 15 else ""
+
+    content = (
+        f"本地知识库：{len(papers)} 篇论文，{len(chunks)} 块，"
+        f"当前版本 {version}，已登记 PDF {files} 个。\n论文清单：\n"
+        + "\n".join(titles)
+        + more
+    )
+    return ToolResult(
+        True,
+        content,
+        {
+            "papers": len(papers),
+            "chunks": len(chunks),
+            "kb_version": version,
+            "files": files,
+        },
+    )
+
+
+def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
+    query = _text(arguments, "query")
+    limit = _integer(arguments, "limit", default=20, minimum=1, maximum=MAX_SEARCH_LIMIT)
+    oa_only = bool(arguments.get("oa_only", False))
+
+    ctx.notify(f"[检索] 「{query}」…")
+    run = run_discovery(
+        query,
+        db=ctx.db,
+        limit=limit,
+        sort="cited",
+        oa_only=oa_only,
+        mailto=ctx.mailto,
+        # 复用已打开的连接：检索要读"库里有哪些论文"来标 in_library，
+        # 另开一条连接读到的是另一个快照，刚入库的论文可能被当成"不在库"
+        identity=ctx.identity,
+        kb=ctx.kb,
+    )
+    ctx.last_run = run  # 新快照 → 上一轮的序号立即作废
+
+    if not run.views:
+        warnings = "；".join(run.warnings) if run.warnings else "上游没返回候选"
+        return ToolResult.failure(
+            f"检索「{query}」没有结果：{warnings}。换更具体的英文术语再试。",
+            query=query,
+        )
+
+    lines = [run.summary_line(), ""]
+    lines.append("编号 | 年 | 引用 | 能否下载 | 标题")
+    for view in run.views:
+        reason = _blocker_label(view) if not view.can_download else "可下"
+        if view.blocker_detail:
+            # 只说"许可证不在允许清单"不够：模型会回一句"工具没给具体是哪条"，
+            # 用户还得自己再查一遍。带上依据，它就能解释到底卡在哪。
+            reason += f"（{_short(view.blocker_detail, 26)}）"
+        citations = view.citation_count if view.citation_count is not None else "?"
+        lines.append(
+            f"{view.index:>3} | {view.year or '?'} | {citations} | {reason} | {view.title[:64]}"
+        )
+    lines.append("")
+    lines.append(
+        "注意：编号只对**本次检索**有效，换一次检索就重新编号。"
+        "要下载就调 download_papers 并传这里的编号。"
+    )
+
+    return ToolResult(
+        True,
+        "\n".join(lines),
+        {
+            "query": query,
+            "candidates": run.candidate_count,
+            "shown": len(run.views),
+            "downloadable": [v.index for v in run.downloadable],
+            "in_library": [v.index for v in run.in_library],
+            "views": [
+                {
+                    "index": v.index,
+                    "title": v.title,
+                    "year": v.year,
+                    "citations": v.citation_count,
+                    "can_download": v.can_download,
+                    "blocker": v.blocker.value if v.blocker else None,
+                    "blocker_label": _blocker_label(v),
+                    "blocker_detail": v.blocker_detail,
+                    "in_library": v.in_library,
+                }
+                for v in run.views
+            ],
+        },
+    )
+
+
+def _download(ctx: ToolContext, **arguments: Any) -> ToolResult:
+    run = ctx.last_run
+    if run is None or not run.views:
+        return ToolResult.failure(
+            "还没有可用的检索结果。先调 search_papers 拿到候选列表，再用这里的编号下载。"
+        )
+
+    selected = _indices(arguments, count=len(run.views))
+    if len(selected) > MAX_DOWNLOAD_PER_CALL:
+        return ToolResult.failure(
+            f"一次最多下 {MAX_DOWNLOAD_PER_CALL} 篇，你给了 {len(selected)} 篇。"
+            f"分批传，比如先下前 {MAX_DOWNLOAD_PER_CALL} 篇。",
+            requested=selected,
+        )
+
+    blocked = [n for n in selected if not run.views[n - 1].can_download]
+    allowed = [n for n in selected if run.views[n - 1].can_download]
+    if not allowed:
+        reasons = "；".join(
+            f"{n}: {_blocker_label(run.views[n - 1])}" for n in blocked
+        )
+        return ToolResult.failure(f"选中的都下不了——{reasons}")
+
+    import httpx
+
+    from paper_evidence_qa.download.service import DownloadService
+
+    ctx.notify(f"[下载] 第 {','.join(str(n) for n in allowed)} 篇…")
+    ctx.save_dir.mkdir(parents=True, exist_ok=True)
+    with httpx.Client(
+        timeout=ctx.timeout, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+    ) as http:
+        report = run_batch(
+            run.views,
+            allowed,
+            candidates=run.candidates_by_index,
+            downloader=DownloadService(http=http, save_dir=ctx.save_dir),
+            save_dir=ctx.save_dir,
+            attempts=ctx.attempts,
+        )
+    ctx.last_report = report
+
+    # 登记文件 → 论文：不登记的话入库会按文件哈希另算 paper_id，同一篇变两条记录
+    for item in report.downloaded:
+        if item.file_path is not None and item.sha256:
+            ctx.identity.save_file(item.paper_id, sha256=item.sha256, local_path=item.file_path)
+            ctx.downloaded_indices.add(item.index)
+
+    lines = []
+    for item in report.items:
+        if item.status is ItemStatus.DOWNLOADED:
+            size = f"{item.size_bytes / 1024:.0f} KB" if item.size_bytes else "大小未知"
+            lines.append(f"  {item.index:>3}. 成功 {size}  {item.title[:64]}")
+        else:
+            label = item.reason_label or item.status.value
+            detail = f"（{item.detail}）" if item.detail else ""
+            lines.append(f"  {item.index:>3}. 失败 {label}{detail}  {item.title[:48]}")
+
+    head = f"下载 {len(allowed)} 篇：成功 {len(report.downloaded)} 篇"
+    if blocked:
+        head += f"；跳过 {len(blocked)} 篇下不了的（{','.join(str(n) for n in blocked)}）"
+    tail = (
+        "\n下一步：调 ingest_papers 把已下载的 PDF 解析入库。"
+        if report.downloaded
+        else "\n没有下载成功的文件，检查网络后可以重试同一批编号。"
+    )
+    return ToolResult(
+        True,
+        head + "\n" + "\n".join(lines) + tail,
+        {
+            "requested": selected,
+            "downloaded": [item.index for item in report.downloaded],
+            "failed": [
+                {"index": item.index, "reason": item.reason_label, "detail": item.detail}
+                for item in report.items
+                if item.status is not ItemStatus.DOWNLOADED
+            ],
+        },
+    )
+
+
+def _ingest(ctx: ToolContext, **arguments: Any) -> ToolResult:
+    chunk_size = _integer(
+        arguments, "chunk_size", default=ctx.chunk_size, minimum=100, maximum=8000
+    )
+    chunk_overlap = _integer(
+        arguments, "chunk_overlap", default=ctx.chunk_overlap, minimum=0, maximum=2000
+    )
+    if chunk_overlap >= chunk_size:
+        raise ToolArgumentError(
+            f"chunk_overlap({chunk_overlap}) 必须小于 chunk_size({chunk_size})，否则相邻块完全重叠"
+        )
+
+    downloaded = []
+    if ctx.last_report is not None:
+        downloaded = [
+            (item.file_path, item.paper_id)
+            for item in ctx.last_report.downloaded
+            if item.file_path is not None
+        ]
+
+    ctx.notify(f"[入库] 累积建版（分块 {chunk_size}/{chunk_overlap}）…")
+    outcome = ingest_registered(
+        ctx.db,
+        ctx.save_dir,
+        ctx.identity,
+        downloaded=downloaded,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
+    if outcome.version is None:
+        return ToolResult.failure(
+            "没有可入库的文件：先 download_papers 下几篇，或确认 data/files 里还有已登记的 PDF。"
+        )
+
+    ctx.notify(f"[入库] 新版本 {outcome.version}：{outcome.papers} 篇 / {outcome.chunks} 块")
+    lines = [
+        f"入库完成：{outcome.papers} 篇 / {outcome.chunks} 块，新版本 {outcome.version}。",
+        f"（累积建版：本批下载 {len(downloaded)} 篇 + save_dir 里已登记的其余 PDF 一起重解析）",
+    ]
+    if outcome.missing:
+        lines.append(
+            f"注意：{len(outcome.missing)} 篇的 PDF 已不在原路径，本版不包含它们。"
+        )
+    lines.append(
+        "下一步：ask_library 可以直接提问，但**新版本第一次检索要先给全部块编码，"
+        f"{outcome.chunks} 块大约需要 {max(1, round(outcome.chunks * 0.8 / 60))} 分钟**，"
+        "期间没有输出，不是卡死。"
+    )
+    return ToolResult(
+        True,
+        "\n".join(lines),
+        {
+            "kb_version": outcome.version,
+            "papers": outcome.papers,
+            "chunks": outcome.chunks,
+            "files": outcome.files,
+            "missing": list(outcome.missing),
+        },
+    )
+
+
+def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
+    question = _text(arguments, "question", max_chars=1000)
+    k = _integer(arguments, "k", default=ctx.k, minimum=1, maximum=30)
+    mode = str(arguments.get("mode") or ctx.mode).strip().lower()
+    if mode not in {"hybrid", "semantic", "bm25"}:
+        raise ToolArgumentError(f"mode 只能是 hybrid/semantic/bm25，收到 {mode!r}")
+
+    version = ctx.latest_version()
+    if version is None:
+        return ToolResult.failure("知识库是空的，没有可检索的内容。先找论文、下载、入库。")
+
+    from paper_evidence_qa.generation import DeepSeekChat
+    from paper_evidence_qa.generation.service import AnswerGenerator
+    from paper_evidence_qa.retrieval import BGEM3Embedder, Retriever, index_chunks
+    from paper_evidence_qa.storage.vector_store import VectorStore
+
+    if ctx._chat is None:
+        ctx._chat = DeepSeekChat()
+    if ctx._embedder is None:
+        ctx.notify("[模型] 加载 BGE-M3（首次约 10 秒）…")
+        ctx._embedder = BGEM3Embedder()
+    if ctx._vector is None:
+        ctx._vector = VectorStore(ctx.db)
+
+    _, chunks = ctx.kb.load_kb(version)
+    report = index_chunks(ctx._vector, ctx._embedder, chunks, kb_store=ctx.kb)
+    if not report.is_noop:
+        ctx.notify(f"[向量] 新版本 {version} 编码 {report.embedded} 块…")
+
+    if ctx._retriever is None or getattr(ctx._retriever, "kb_version", None) != version:
+        ctx._retriever = Retriever(
+            ctx.kb,
+            ctx._vector,
+            version,
+            embedder=ctx._embedder,
+            metadata_store=ctx.identity,
+        )
+
+    hits = ctx._retriever.retrieve(question, mode=mode, k=k)
+    if not hits:
+        return ToolResult(
+            True,
+            "本地库里没有召回到任何相关段落，无法作答。"
+            "可以换个说法，或者先检索并下载相关论文入库。",
+            {"refused": True, "reason": "empty_recall", "hits": 0},
+        )
+
+    if ctx._generator is None:
+        ctx._generator = AnswerGenerator(ctx._chat)
+    result = ctx._generator.answer(question, hits)
+
+    if result.answer.refused:
+        return ToolResult(
+            True,
+            f"模型拒答：{result.answer.refusal_reason}。"
+            f"（召回到 {len(hits)} 段，但证据不足以支撑回答）",
+            {"refused": True, "reason": result.answer.refusal_reason, "hits": len(hits)},
+        )
+
+    labels = _citation_labels(result)
+    number_of = {evidence.evidence_id: number for number, (evidence, _) in labels.items()}
+
+    lines = [f"回答（{mode}, k={k}, 版本 {version}）：", result.answer.summary or ""]
+    for claim in result.answer.claims:
+        marks = "".join(f"[{number_of[i]}]" for i in claim.evidence_ids if i in number_of)
+        lines.append(f"· {claim.text} {marks}".rstrip())
+
+    lines.append("引用：")
+    for number, (evidence, hit) in labels.items():
+        quote = " ".join(evidence.quote.split())[:280]
+        lines.append(f"  [{number}] {hit.citation_label}")
+        lines.append(f"      「{quote}」")
+
+    return ToolResult(
+        True,
+        "\n".join(lines),
+        {
+            "refused": False,
+            "hits": len(hits),
+            "claims": len(result.answer.claims),
+            "evidence": len(labels),
+            "model": result.model,
+            "prompt_tokens": result.prompt_tokens,
+            "completion_tokens": result.completion_tokens,
+        },
+    )
+
+
+def _short(text: str, limit: int) -> str:
+    """压成一行并截断。表格里塞多行会把列宽彻底打乱。"""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _blocker_label(view: Any) -> str:
+    """阻断原因的人话。模型要能读懂"为什么下不了"，才说得清该不该换策略。"""
+    from paper_evidence_qa.discover.view import BLOCKER_LABELS
+
+    if view.blocker is None:
+        return "可下"
+    return BLOCKER_LABELS.get(view.blocker, view.blocker.value)
+
+
+def _citation_labels(result: Any) -> dict[int, tuple[Any, Any]]:
+    """编号 → (证据, 命中的块)。
+
+    编号必须与**模型看到的编号**一致，也就是 ``used_hits`` 的顺序——正文里的
+    ``[1]`` 和引用列表里的 ``[1]`` 因此指同一段。照 claims 出现顺序数会串号：
+    断言可以反复引同一段，也可能只引第 3 段不引前两段。
+    """
+    from paper_evidence_qa.ids import deterministic_id
+
+    by_evidence = {item.evidence_id: item for item in result.evidence}
+    labels: dict[int, tuple[Any, Any]] = {}
+    for number, hit in enumerate(result.used_hits, start=1):
+        evidence = by_evidence.get(deterministic_id("evd", hit.chunk_id))
+        if evidence is not None:
+            labels[number] = (evidence, hit)
+    return labels
+
+
+# ---------------------------------------------------------------- 组装
+
+
+SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过调用工具完成用户的任务。
+
+你的工具：
+- search_papers：在线检索论文候选，返回带编号的列表和"能否下载"及原因
+- download_papers：按编号下载（编号只对最近一次检索有效，一次最多 10 篇）
+- ingest_papers：把已下载的 PDF 解析入库，产生新的知识库版本
+- ask_library：在本地知识库上带引用地回答研究问题
+- library_status：查看库里有多少论文
+
+工作原则：
+1. **先看再动**。用户说"帮我找论文"，就先 search_papers 并**把候选列表讲给用户看**，
+   不要不问就下载。
+2. **不要在文字里再问一遍"要不要下"**。download_papers / ingest_papers 在命令行里
+   会自己弹确认（用户按 y/n），你再问一次只会让对话卡在原地。用户说了"下"就调工具。
+3. **不要编造**。论文标题、编号、数字都只能来自工具返回值。工具没给的，就说没有。
+4. **cite 来自 ask_library**。回答研究问题时用它，并保留 [n] 编号引用；
+   它说拒答就是证据不足，不要自己补答案。
+5. **注意耗时**。入库后第一次检索要给全部块编码，可能十几分钟；
+   提前告诉用户，别让它以为卡住。
+6. 用中文回答，简洁直接。不要复述工具返回的整张表，挑关键的说。
+"""
+
+
+def build_tools(ctx: ToolContext) -> list[Tool]:
+    """组装五个工具。工具名的排序固定，便于 prompt 缓存命中。"""
+
+    def make(handler: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
+        return handler
+
+    return [
+        Tool(
+            name="library_status",
+            description="查看本地知识库：有多少篇论文、多少块、当前版本号、已登记 PDF 数。不联网。",
+            parameters={"type": "object", "properties": {}, "required": []},
+            handler=lambda **kw: _status(ctx),
+        ),
+        Tool(
+            name="search_papers",
+            description=(
+                "在线检索学术论文候选（arXiv/OpenAlex/Crossref/Semantic Scholar）。"
+                "返回带编号的列表：年份、引用数、能否下载及原因、标题。"
+                "不下载任何文件。编号只对本次检索有效。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "英文检索词，例如 'chunk size retrieval augmented generation'",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": f"返回多少条候选，1~{MAX_SEARCH_LIMIT}，默认 20",
+                    },
+                    "oa_only": {
+                        "type": "boolean",
+                        "description": "只保留开放获取的候选，默认 false",
+                    },
+                },
+                "required": ["query"],
+            },
+            handler=make(lambda **kw: _search(ctx, **kw)),
+        ),
+        Tool(
+            name="download_papers",
+            description=(
+                "按编号下载最近一次 search_papers 结果里的论文 PDF。"
+                f"一次最多 {MAX_DOWNLOAD_PER_CALL} 篇。只有 can_download 为真的能下，"
+                "其余会被跳过并给出原因。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "indices": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "要下载的编号，如 [3, 5]。必须是最近一次检索结果里的编号",
+                    }
+                },
+                "required": ["indices"],
+            },
+            handler=make(lambda **kw: _download(ctx, **kw)),
+        ),
+        Tool(
+            name="ingest_papers",
+            description=(
+                "把已下载的 PDF 解析、分块并写入知识库，产生一个新版本。"
+                "会连带把 data/files 里所有已登记的 PDF 一起重解析（累积建版）。"
+                "换分块大小做对照实验时改 chunk_size。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "chunk_size": {
+                        "type": "integer",
+                        "description": "每块字符数，默认 1200。常用 600/1200/2400",
+                    },
+                    "chunk_overlap": {
+                        "type": "integer",
+                        "description": "相邻块重叠字符数，默认 150，须小于 chunk_size",
+                    },
+                },
+                "required": [],
+            },
+            handler=make(lambda **kw: _ingest(ctx, **kw)),
+        ),
+        Tool(
+            name="ask_library",
+            description=(
+                "在本地知识库上回答研究问题，返回带 [n] 编号的引用。"
+                "证据不足时会拒答——这是正确行为，不要据此自己编答案。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要问的问题"},
+                    "k": {
+                        "type": "integer",
+                        "description": "召回多少段作证据，默认 10，1~30",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["hybrid", "semantic", "bm25"],
+                        "description": "召回方式，默认 hybrid（向量+关键词融合）",
+                    },
+                },
+                "required": ["question"],
+            },
+            handler=make(lambda **kw: _ask(ctx, **kw)),
+        ),
+    ]
+
+
+__all__ = [
+    "MAX_DOWNLOAD_PER_CALL",
+    "SYSTEM_PROMPT",
+    "Tool",
+    "ToolArgumentError",
+    "ToolContext",
+    "ToolRegistry",
+    "ToolResult",
+    "build_tools",
+]

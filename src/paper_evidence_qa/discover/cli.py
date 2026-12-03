@@ -48,6 +48,11 @@ from paper_evidence_qa.discover.batch import (
     summarize,
 )
 from paper_evidence_qa.discover.select import SelectionError, parse_selection
+from paper_evidence_qa.discover.service import (
+    USER_AGENT,
+    ingest_registered,
+    run_discovery,
+)
 from paper_evidence_qa.discover.view import (
     BLOCKER_LABELS,
     CandidateView,
@@ -59,7 +64,6 @@ from paper_evidence_qa.env import DEFAULT_DOTENV, load_dotenv
 
 DEFAULT_DB = Path("data/kb.sqlite3")
 DEFAULT_SAVE_DIR = Path("data/files")
-USER_AGENT = "paper-evidence-qa/0.6 (research; contact: local)"
 DEFAULT_MAILTO = "paper-evidence-qa@example.org"
 
 EXIT_OK = 0
@@ -150,17 +154,6 @@ def _run_ingest_only(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    from paper_evidence_qa.dedup import (
-        find_version_groups,
-        merge_candidates,
-        resolve_identities,
-        resolve_version_groups,
-    )
-    from paper_evidence_qa.schemas.task import PaperQARequest
-    from paper_evidence_qa.sources.http import HttpxHttpClient
-    from paper_evidence_qa.sources.registry import SearchService, SourceRegistry
-    from paper_evidence_qa.ids import random_id
-
     identity = kb = None
     if args.db is not None:
         from paper_evidence_qa.storage.identity_store import IdentityStore
@@ -169,55 +162,32 @@ def _run(args: argparse.Namespace) -> int:
         identity, kb = IdentityStore(args.db), KBStore(args.db)
 
     try:
-        library_ids = {
-            row["paper_id"] for row in kb.list_papers()
-        } if kb is not None else set()
-
-        # ---- M2：跨源检索 ----
-        http = HttpxHttpClient(timeout_seconds=20.0)
-        registry = SourceRegistry.with_defaults(http=http, mailto=args.mailto)
-        request = PaperQARequest(
-            request_id=random_id("req"),
-            requested_at=datetime.now(timezone.utc),
-            question=args.query,
-            allow_online=True,
-        )
         print(f"检索「{args.query}」…", file=sys.stderr)
-        outcome = SearchService(registry).search(request, open_access_only=args.oa_only)
-        if not outcome.candidates:
+        # 检索/去重/视图全在 service 里，与对话式 Agent 共用同一条管线。
+        # 两个入口各写一套的话，排序与身份复用迟早分叉。
+        run = run_discovery(
+            args.query,
+            limit=args.limit,
+            sort=args.sort,
+            oa_only=args.oa_only,
+            mailto=args.mailto,
+            identity=identity,
+            kb=kb,
+        )
+        if not run.views:
             print("没有检索到候选：换个查询词，或检查网络与上游可用性", file=sys.stderr)
-            for warning in outcome.warnings:
-                print(f"  ! {warning.message}", file=sys.stderr)
+            for warning in run.warnings:
+                print(f"  ! {warning}", file=sys.stderr)
             return EXIT_NOTHING
 
-        # ---- M4：去重 / 身份对齐 / 版本族 ----
-        merged = merge_candidates(outcome.candidates)
-        papers = [result.paper for result in merged]
-        known = identity.load_known() if identity is not None else []
-        resolutions = resolve_identities(papers, known)
-        paper_ids = {key: value.paper_id for key, value in resolutions.items()}
-        families = find_version_groups(papers)
-        resolved_groups = resolve_version_groups(families, known, paper_ids)
-        reused = sum(1 for value in resolutions.values() if value.matched_by)
+        views = run.views
+        truncated = run.kept
+        families = run.families
+        paper_ids = run.paper_ids
+        resolved_groups = run.resolved_groups
+        library_ids = run.library_ids
 
-        merged = _sorted(merged, args.sort)
-        truncated = merged[: args.limit] if args.limit else merged
-        views = build_views(
-            truncated,
-            paper_ids=paper_ids,
-            library_ids=library_ids,
-            families=families,
-        )
-
-        downloadable = sum(1 for view in views if view.can_download)
-        print(
-            f"候选 {len(outcome.candidates)} 条 → 去重 {len(merged)} 篇"
-            f"（身份复用 {reused} 篇）"
-            f" → 版本族 {len(families)} 个"
-            f" → 展示 {len(views)} 篇，其中可下载 {downloadable} 篇"
-            f" · 已在库 {sum(1 for view in views if view.in_library)} 篇",
-            file=sys.stderr,
-        )
+        print(run.summary_line(), file=sys.stderr)
         for family in families:
             if len(family.members) > 1:
                 print(
@@ -440,94 +410,56 @@ def _record_files(identity, report) -> None:  # noqa: ANN001 — IdentityStore |
 
 
 def _ingest(args: argparse.Namespace, report, identity=None) -> str | None:  # noqa: ANN001 — BatchReport
-    """解析入库并返回新版本号；没有可入的文件时返回 ``None``。"""
-    from paper_evidence_qa.discover.batch import registered_files_in
-    from paper_evidence_qa.ingest.models import IngestOptions, IngestRequest
-    from paper_evidence_qa.ingest.pypdf_parser import PypdfParser
-    from paper_evidence_qa.ingest.service import IngestService
-    from paper_evidence_qa.storage.kb_store import KBStore
+    """解析入库并返回新版本号；没有可入的文件时返回 ``None``。
 
+    真正建版的动作在 ``service.ingest_registered`` 里，与对话式 Agent 共用——
+    入库是写操作，两份实现迟早会在"带哪些文件、用哪个 paper_id"上分叉。
+    这里只负责把进度讲给人听。
+    """
     downloaded = [item for item in report.downloaded if item.file_path is not None]
-    # 之前几轮下好、这一轮没动的 PDF 也要进本版：否则"库里 18 篇"变成"最新版只有这一批"
-    earlier = registered_files_in(
-        Path(args.save_dir), identity.load_files() if identity is not None else {}
+    outcome = ingest_registered(
+        args.db,
+        args.save_dir,
+        identity,
+        downloaded=[(item.file_path, item.paper_id) for item in downloaded],
+        chunk_size=args.chunk_size,
+        chunk_overlap=args.chunk_overlap,
     )
-    if not downloaded and not earlier:
-        return None
 
-    store = KBStore(args.db)
-    try:
-        existing = [
-            (row.get("latest_source_path") or "", row["paper_id"])
-            for row in store.list_papers()
-        ]
-        files, paper_ids, missing = accumulate_files(
-            existing,
-            [(item.file_path, item.paper_id) for item in downloaded] + earlier,
-        )
-        if missing:
-            print(
-                f"[警告] 库中 {len(missing)} 篇的 PDF 已不在原路径，本版将不包含它们：",
-                file=sys.stderr,
-            )
-            for path in missing[:5]:
-                print(f"  - {path}", file=sys.stderr)
-        reused = len(files) - len(downloaded)
+    if outcome.missing:
         print(
-            f"\n[入库] 累积建版：库内已有 {reused} 篇 + 本批下载 {len(downloaded)} 篇"
-            f" = {len(files)} 个文件",
+            f"[警告] 库中 {len(outcome.missing)} 篇的 PDF 已不在原路径，本版将不包含它们：",
             file=sys.stderr,
         )
-        print("       每批都重解析全量，是为了让一个版本对应一份完整快照", file=sys.stderr)
+        for path in outcome.missing[:5]:
+            print(f"  - {path}", file=sys.stderr)
 
-        result = IngestService(parser=PypdfParser()).process(
-            IngestRequest(
-                files=files,
-                options=IngestOptions(
-                    chunk_size=args.chunk_size, chunk_overlap=args.chunk_overlap
-                ),
-                paper_ids=paper_ids,
-            )
-        )
-        attach_ingest(report, result)
+    if outcome.result is not None:
+        attach_ingest(report, outcome.result)
 
-        for item in downloaded:
-            if item.chunk_count is not None:
-                print(f"  {item.index:>3}. {item.chunk_count} 块  {item.title[:56]}")
-            elif item.ingest_error:
-                print(
-                    f"  {item.index:>3}. 解析失败  {item.ingest_error}  {item.title[:40]}",
-                    file=sys.stderr,
-                )
-
-        if result.papers:
-            store.save_ingest(result)
-            print(
-                f"[落库] {args.db} ← {result.kb_version.kb_version}"
-                f"（{len(result.papers)} 篇 / {len(result.chunks)} 块）"
-            )
-            return result.kb_version.kb_version
-        return None
-    finally:
-        store.close()
-
-
-def _sorted(results: list, mode: str) -> list:  # noqa: ANN001
-    """显示排序。默认按引用数降序——这是**展示顺序**，不是相关度结论。
-
-    四个源的内部排序各不相同（arXiv 按提交时间、Crossref 按相关度），拼在一起
-    没有可比性；引用数至少是个跨源可比的量。人挑的时候看编号，不看到底"多相关"。
-    ``--sort none`` 保留各源原始顺序，用于复核上游是否正常。
-    """
-    if mode == "none":
-        return list(results)
-    if mode == "recent":
-        return sorted(results, key=lambda r: (r.paper.year or 0), reverse=True)
-    return sorted(
-        results,
-        key=lambda r: (r.paper.citation_count is not None, r.paper.citation_count or 0, r.paper.year or 0),
-        reverse=True,
+    reused = outcome.files - len(downloaded)
+    print(
+        f"\n[入库] 累积建版：库内已有 {reused} 篇 + 本批下载 {len(downloaded)} 篇"
+        f" = {outcome.files} 个文件",
+        file=sys.stderr,
     )
+    print("       每批都重解析全量，是为了让一个版本对应一份完整快照", file=sys.stderr)
+
+    for item in downloaded:
+        if item.chunk_count is not None:
+            print(f"  {item.index:>3}. {item.chunk_count} 块  {item.title[:56]}")
+        elif item.ingest_error:
+            print(
+                f"  {item.index:>3}. 解析失败  {item.ingest_error}  {item.title[:40]}",
+                file=sys.stderr,
+            )
+
+    if outcome.version:
+        print(
+            f"[落库] {args.db} ← {outcome.version}"
+            f"（{outcome.papers} 篇 / {outcome.chunks} 块）"
+        )
+    return outcome.version
 
 
 def _blocker_summary(views: Sequence[CandidateView]) -> str:

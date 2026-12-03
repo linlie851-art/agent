@@ -83,9 +83,54 @@
 | pytest | 8.4.2 |
 | httpx | 0.28.1 |
 
-该环境已跑通全部 210 个用例（M1 76 例 + M2 134 例，`210 passed`）。换环境后必须重跑，详见 `spec/已完成任务.md` 的验证记录。
+该环境已跑通全部 993 个用例（`993 passed, 1 skipped`）。换环境后必须重跑，详见 `spec/已完成任务.md` 的验证记录。
 
 M2 的全部测试**不依赖公网**：HTTP 客户端通过注入假实现替换（`tests/fakes.py`），响应使用 `fixtures/sources/` 的脱敏样本。因此断网也能跑全量测试。
+
+## 怎么用（对话式）
+
+不需要背命令行开关——直接说人话，Agent 自己决定调哪个工具。
+
+```bash
+# 交互模式（推荐）：多轮对话，能指代上文
+python -m paper_evidence_qa.chat
+
+# 单次问答
+python -m paper_evidence_qa.chat "找几篇讲 chunk size 对检索影响的论文"
+```
+
+进去以后可以这样聊：
+
+```
+你 > 找 5 篇讲 late chunking 的论文
+    ← 调 search_papers，列出带编号的候选（年份/引用数/能否下载及原因）
+你 > 第 3 篇那篇原始的，下下来
+    ← 调 download_papers，按编号下（只对最近一次检索有效）
+你 > 入库，然后用它们说说 late chunking 到底解决什么问题
+    ← 调 ingest_papers 建版，再调 ask_library 带 [n] 引用回答
+```
+
+REPL 内的命令（`/help` 看全）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/status` | 库里多少篇/多少块/当前版本（直接读库，不花 token） |
+| `/tools` | 能调哪些工具、各收什么参数 |
+| `/trace on\|off` | 每次工具调用是否打印 |
+| `/confirm on\|off` | 下载/入库前是否要你按 y 确认（默认开） |
+| `/reset` | 清空对话上下文（库和文件不动） |
+
+工具共五个：`library_status`、`search_papers`、`download_papers`、`ingest_papers`、`ask_library`。
+写操作（下载/入库）默认要人在终端里按 `y`——批处理时用 `--yes` 显式关掉确认。
+
+命令行入口仍在，用于可复现的批量实验（序号会漂，跨天复现请用标题）：
+
+```bash
+python -m paper_evidence_qa.discover "RAG chunk size" --limit 20          # 只列候选
+python -m paper_evidence_qa.discover "chunking strategies" --title "chunk size" --download --ingest --db data/kb.sqlite3
+python -m paper_evidence_qa.discover x --db data/kb.sqlite3 --ingest-only --chunk-size 600   # 换分块重建
+python -m paper_evidence_qa.ask "chunk size 如何影响检索质量"              # 只问答，不联网
+```
 
 ## 运行测试
 
@@ -106,6 +151,7 @@ python -m pip install -e ".[dev]"
 
 ## 当前进度
 
-- 已完成：M0 项目规范与文档体系、M1 统一数据模型与接口契约、M2 多源在线检索适配器、M5 本地文献解析与分块索引（解析 → 分块 → SQLite 落库，CLI 可跑真实 PDF，261 测试通过）。
-- 进行中：M3 开放获取全文下载与合规层。
-- 下一步见 `spec/未来规划.md`（之后依次为 M4 去重与版本关系、M6 召回与重排）。
+- 已完成：M0 项目规范与文档体系、M1 契约层、M2 多源在线检索、M3 下载与合规、M4 去重与版本关系、M5 解析与分块、M6 召回与重排、M7 充分性判断、M8 证据生成、M9 编排（状态机 + **对话式 Agent 层**）。
+- 当前全量测试：`993 passed, 1 skipped`（零网络：上游响应全部来自 `fixtures/`）。
+- 进行中：M10 运行记录（`runs` 表已落库）、M11 评估闭环。
+- 下一步见 `spec/未来规划.md`。
