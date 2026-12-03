@@ -23,6 +23,7 @@ from enum import Enum
 from pathlib import Path
 import time
 
+from paper_evidence_qa.discover.naming import ensure_readable_link
 from paper_evidence_qa.discover.view import BLOCKER_LABELS, BlockerCode, CandidateView
 from paper_evidence_qa.download.service import DownloadService
 from paper_evidence_qa.schemas.domain import DownloadStatus
@@ -175,6 +176,9 @@ def _download_one(
         item.sha256 = record.sha256
         item.size_bytes = record.file_size_bytes
         item.file_path = save_dir / f"{record.sha256}.pdf"
+        # 顺手建一个可读名字的硬链接（不占额外空间），否则用户在 data/files 里
+        # 只看到 32 位十六进制，认不出哪篇是哪篇。失败不影响下载本身。
+        ensure_readable_link(save_dir, record.sha256, view.title)
         return item
 
     if record.status is DownloadStatus.REJECTED_FILE_TYPE:

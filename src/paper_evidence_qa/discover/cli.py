@@ -108,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
 
     load_dotenv(args.env_file)
 
+    if args.relink_titles:
+        if args.db is None:
+            print("[错误] --relink-titles 需要 --db：标题存在身份表里", file=sys.stderr)
+            return EXIT_CONFIG
+        return _run_relink(args)
+
     if args.ingest_only:
         return _run_ingest_only(args)
 
@@ -126,6 +132,47 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_CONFIG
 
     return _run(args)
+
+
+def _run_relink(args: argparse.Namespace) -> int:
+    """给已登记的 PDF 补可读文件名。不联网、不重解析、不动块和向量。
+
+    存在的理由是「先下载、后改命名规则」：老文件是纯哈希名，用户打开 data/files
+    认不出哪篇是哪篇，而重新下载一遍毫无意义——内容还在，只缺一个名字。
+    query 位置参数在这条路径上完全不参与（argparse 的位置参数是必填的）。
+    """
+    from paper_evidence_qa.discover.naming import backfill_readable_links
+    from paper_evidence_qa.storage.identity_store import IdentityStore
+
+    identity = IdentityStore(args.db)
+    try:
+        files = identity.load_files()
+        if not files:
+            print(
+                "库里没有登记过任何 PDF：先跑一次 --download",
+                file=sys.stderr,
+            )
+            return EXIT_NOTHING
+        metadata = identity.load_metadata(list(files.values()))
+    finally:
+        identity.close()
+
+    entries = [
+        (sha256, getattr(metadata.get(paper_id), "title", None))
+        for sha256, paper_id in files.items()
+    ]
+    linked, skipped = backfill_readable_links(args.save_dir, entries)
+    print(f"可读文件名：建成 {linked} 个，跳过 {skipped} 个", file=sys.stderr)
+    print(f"目录：{args.save_dir / 'by-title'}", file=sys.stderr)
+
+    no_title = sum(1 for _, title in entries if not title)
+    if no_title:
+        print(
+            f"其中 {no_title} 个没有标题（身份表里是空的），只能叫 untitled_<哈希>。"
+            "补标题后可重跑这条命令。",
+            file=sys.stderr,
+        )
+    return EXIT_OK if linked else EXIT_NOTHING
 
 
 def _run_ingest_only(args: argparse.Namespace) -> int:
@@ -574,6 +621,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mailto", default=DEFAULT_MAILTO, help="礼貌代理邮箱（上游限流用）")
     parser.add_argument("--json", action="store_true", help="输出 JSON（不打印表格）")
     parser.add_argument("--env-file", default=DEFAULT_DOTENV, help="从这里读环境变量")
+    parser.add_argument(
+        "--relink-titles",
+        action="store_true",
+        help="给 save-dir 里已登记的 PDF 补可读文件名（不联网，query 不参与）",
+    )
     return parser
 
 

@@ -66,9 +66,19 @@ def decide(*, oa_status: OAStatus, license_value: str | None, oa_url: str | None
     # 4. 许可证必须在允许清单内
     normalized = (license_value or "").strip().lower()
     if normalized not in ALLOWED_LICENSES:
+        if not normalized:
+            # 「上游没给许可证」和「许可证明确不在清单」是两件事：前者是元数据缺失，
+            # 论文本身可能完全开放，只是 OpenAlex/Crossref 没填这个字段；后者是明确
+            # 知道授权不允许再分发。混成一句"未知 不在允许清单内"，用户没法判断
+            # 该去补元数据、还是该换一篇。实测这就占了"搜不到论文"的一半以上。
+            return ComplianceDecision(
+                False,
+                "上游未提供许可证，无法确认可否再分发（元数据缺失，非授权被拒）",
+                ComplianceCode.LICENSE_NOT_ALLOWED,
+            )
         return ComplianceDecision(
             False,
-            f"许可证 {license_value or '未知'} 不在允许清单内",
+            f"许可证 {license_value} 不在允许清单内",
             ComplianceCode.LICENSE_NOT_ALLOWED,
         )
 

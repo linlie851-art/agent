@@ -442,11 +442,15 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
         f"候选 {run.candidate_count} 条 → 去重 {len(run.merged)} 篇"
         f"（身份复用 {run.reused} 篇）→ 版本族 {len(run.families)} 个 → "
     )
-    head += (
-        f"展示 {len(shown.views)} 篇（含不可下载）"
-        if include_blocked
-        else f"可下载 {len(shown.views)} 篇"
-    )
+    # 用"共 N 篇，其中 M 篇可下载"而不是光说"可下载 M 篇"：只说后半句，
+    # 用户会以为这次检索只找到 M 篇（实测有人以为检索坏了）。
+    total = len(run.views)
+    if include_blocked:
+        head += f"展示 {len(shown.views)} 篇（含不可下载）"
+    elif len(shown.views) == total:
+        head += f"共 {total} 篇，全部可下载"
+    else:
+        head += f"共 {total} 篇，其中 {len(shown.views)} 篇可下载"
     lines = [head, ""]
 
     if not shown.views:
@@ -471,6 +475,13 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
             },
         )
 
+    # 不可下载的分布放在表格**之前**：它解释的是"为什么只有这么几篇"，
+    # 放在后面读起来像脚注，模型往往顺手略过，用户就以为检索坏了。
+    if not include_blocked:
+        note = _blocked_note(run)
+        if note:
+            lines.append(note)
+
     if include_blocked:
         lines.append("编号 | 年 | 引用 | 能否下载 | 标题")
     else:
@@ -487,13 +498,11 @@ def _search(ctx: ToolContext, **arguments: Any) -> ToolResult:
         cells.append(_short(view.title, 80))
         lines.append(" | ".join(cells))
 
-    if not include_blocked:
-        note = _blocked_note(run)
-        if note:
-            lines.append("")
-            lines.append(
-                note + "需要明细时调 search_papers 并传 include_blocked=true 重新检索。"
-            )
+    if not include_blocked and _blocked_note(run):
+        lines.append("")
+        lines.append(
+            "要看被挡下的那些的标题和各自原因，调 search_papers 并传 include_blocked=true。"
+        )
 
     lines.append("")
     lines.append(
@@ -893,8 +902,16 @@ SYSTEM_PROMPT = """你是「科研文献搜集与证据问答」助手，通过�
 6. **问某一篇论文**（"这篇主要研究什么""发现了什么成果""它的局限是什么"）时，
    ask_library 传 paper=标题片段、k=15~20：整篇总结要覆盖引言和结论，k=10 通常只拿到方法段。
    标题记不准就问用户，不要挑一个看起来像的。
-7. 用中文回答，简洁直接。候选表之外的说明控制在两句内。用户问"某篇为什么下不了"时，
+7. **检索词照用户的语言给，不要自动翻译**。用户说"搜强化学习的论文"就传「强化学习」，
+   不要说成 reinforcement learning——那样返回的全是英文文献，中文期刊一篇都进不来，
+   而用户没准要的就是中文。要英文文献时用户会自己说 English / 英文 / 顶会。
+
+8. 用中文回答，简洁直接。候选表之外的说明控制在两句内。用户问"某篇为什么下不了"时，
    再调 search_papers 并传 include_blocked=true，别靠猜。
+
+9. **结果少要解释原因**。可下载篇数远少于候选总数时（比如 69 篇只剩 2 篇），
+   先用一句话说清"为什么只剩这些"（许可未知 / 无开放获取链接 / 同族重复），
+   再给候选。只说"搜到 2 篇"会让用户以为检索坏了。
 """
 
 
@@ -923,7 +940,12 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "英文检索词，例如 'chunk size retrieval augmented generation'",
+                        "description": (
+                            "检索词，**用用户提问的语言**，不要擅自翻译。用户说「强化学习」"
+                            "就传「强化学习」，说 reinforcement learning 就传英文。"
+                            "上游 OpenAlex/Crossref 的中文期刊记录足以支撑中文检索，"
+                            "擅自译成英文会把中文文献整体丢掉。"
+                        ),
                     },
                     "limit": {
                         "type": "integer",

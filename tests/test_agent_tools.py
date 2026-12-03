@@ -756,3 +756,53 @@ class TestPaperScopedAsk:
         assert [hit.paper_id for hit in seen] == ["ppr_a", "ppr_a"]
         assert result.data["paper_id"] == "ppr_a"
         assert "单篇" in result.content
+
+
+class TestSearchHeadReadsLikeAFunnel:
+    """「可下载 2 篇」会被读成"只搜到 2 篇"，必须同时给出候选总数。
+
+    实测：用户搜"强化学习"，模型译成 reinforcement learning，69 条候选里
+    20 篇可展示、2 篇可下载；工具只写了"可下载 2 篇"，用户以为检索坏了。
+    """
+
+    def _search(self, monkeypatch, tmp_path, views):
+        from paper_evidence_qa.agent import tools as tools_module
+
+        monkeypatch.setattr(tools_module, "run_discovery", lambda *a, **kw: run_with(views))
+        ctx = context(tmp_path)
+        try:
+            return tools_module._search(ctx, query="x")
+        finally:
+            ctx.close()
+
+    def test_head_states_total_and_downloadable(self, monkeypatch, tmp_path) -> None:
+        views = [
+            view(1, title="可下"),
+            view(2, title="不可下", blocker=BlockerCode.LICENSE_NOT_ALLOWED),
+            view(3, title="也不可下", blocker=BlockerCode.MISSING_OA_URL),
+        ]
+
+        result = self._search(monkeypatch, tmp_path, views)
+
+        assert "共 3 篇" in result.content
+        assert "1 篇可下载" in result.content
+        # 不能只留一句"可下载 1 篇"——那正是引起误会的写法
+        assert "→ 可下载 1 篇" not in result.content
+
+    def test_blocked_note_comes_before_the_table(self, monkeypatch, tmp_path) -> None:
+        """原因分布必须在表格之前：它解释"为什么只有这么几篇"，
+        放表格后面会被当成脚注略过。"""
+        views = [
+            view(1, title="可下"),
+            view(2, title="不可下", blocker=BlockerCode.LICENSE_NOT_ALLOWED),
+        ]
+
+        body = self._search(monkeypatch, tmp_path, views).content
+        note_at = body.index("另有 1 篇不可下载")
+        table_at = body.index("编号 | 年")
+
+        assert note_at < table_at
+
+    def test_all_downloadable_says_so(self, monkeypatch, tmp_path) -> None:
+        body = self._search(monkeypatch, tmp_path, [view(1), view(2)]).content
+        assert "共 2 篇，全部可下载" in body
