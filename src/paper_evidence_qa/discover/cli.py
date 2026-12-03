@@ -16,9 +16,17 @@
     python -m paper_evidence_qa.discover "RAG chunk size" --limit 20 \\
         --db data/kb.sqlite3 --pick 1,3-5 --download --ingest
 
+    # 按标题选（序号两次运行之间会漂移，要复现就靠标题）
+    python -m paper_evidence_qa.discover "chunking strategies" --limit 40 \\
+        --db data/kb.sqlite3 --title "chunk size" --title "granularity" --download
+
     # 不指定 --pick：下载所有可下的（最多 --max-download 篇），适合先灌一批
     python -m paper_evidence_qa.discover "retrieval augmented generation" \\
         --db data/kb.sqlite3 --download --ingest --max-download 20
+
+    # 换 chunk size 重建一版（不联网、不重下）
+    python -m paper_evidence_qa.discover x --db data/kb.sqlite3 \\
+        --ingest-only --chunk-size 600 --chunk-overlap 80
 
 退出码：``0`` 至少一篇完成 / ``1`` 没有候选或全部未成 / ``2`` 配置或参数错误。
 """
@@ -27,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -65,14 +74,38 @@ def main(argv: list[str] | None = None) -> int:
     if args.pick is not None and not args.download:
         print("[错误] --pick 需要配合 --download：只选不下什么也不会发生", file=sys.stderr)
         return EXIT_CONFIG
+    if args.title is not None and not args.download:
+        print("[错误] --title 需要配合 --download：只列候选不必筛选", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.title is not None and args.pick is not None:
+        print(
+            "[错误] --title 与 --pick 只能给一个：两套选择器同时生效时，"
+            "说不清是交集还是并集",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
     if args.ingest and not args.download:
         print("[错误] --ingest 需要配合 --download", file=sys.stderr)
         return EXIT_CONFIG
     if args.ingest and args.db is None:
         print("[错误] --ingest 需要 --db：不入库的解析结果只存在内存里", file=sys.stderr)
         return EXIT_CONFIG
+    if args.ingest_only:
+        if args.db is None:
+            print("[错误] --ingest-only 需要 --db", file=sys.stderr)
+            return EXIT_CONFIG
+        if args.download or args.pick is not None or args.title is not None:
+            print(
+                "[错误] --ingest-only 不与 --download/--pick/--title 同用："
+                "它不联网，选论文没有意义",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
 
     load_dotenv(args.env_file)
+
+    if args.ingest_only:
+        return _run_ingest_only(args)
 
     if args.pick is not None:
         try:
@@ -81,7 +114,39 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[错误] {exc}", file=sys.stderr)
             return EXIT_CONFIG
 
+    if args.title is not None:
+        try:
+            _compile_titles(args.title)  # 正则写错要联网前报，不是跑完 70 条候选才崩
+        except re.error as exc:
+            print(f"[错误] --title 正则不合法：{exc}", file=sys.stderr)
+            return EXIT_CONFIG
+
     return _run(args)
+
+
+def _run_ingest_only(args: argparse.Namespace) -> int:
+    """不联网，只用已登记的 PDF 重建一版知识库。
+
+    存在的理由是对照实验：换 ``--chunk-size`` 要重新分块，但论文一篇都不用重下。
+    走这条路径时查询词完全不参与（它仍占位置，是因为 argparse 的位置参数是必填的）。
+    """
+    from paper_evidence_qa.discover.batch import BatchReport
+    from paper_evidence_qa.storage.identity_store import IdentityStore
+
+    identity = IdentityStore(args.db)
+    try:
+        if not identity.load_files():
+            print(
+                "库里没有登记过任何 PDF：先跑一次 --download，"
+                "下载时会把「文件 ↔ 论文」的对应关系记下来",
+                file=sys.stderr,
+            )
+            return EXIT_NOTHING
+        version = _ingest(args, BatchReport(), identity)
+    finally:
+        identity.close()
+
+    return EXIT_OK if version else EXIT_NOTHING
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -177,10 +242,18 @@ def _run(args: argparse.Namespace) -> int:
         if selected is None:
             return EXIT_CONFIG
         if not selected:
-            print("没有可下载的候选（全部被合规或去重拦下）", file=sys.stderr)
+            if args.title:
+                print(
+                    f"没有标题匹配且可下载的候选（筛选 {len(args.title)} 条正则）；"
+                    "先不加 --title 看一眼候选标题，或放宽 --limit",
+                    file=sys.stderr,
+                )
+            else:
+                print("没有可下载的候选（全部被合规或去重拦下）", file=sys.stderr)
             return EXIT_NOTHING
 
         report = _download(args, views, truncated, selected)
+        _record_files(identity, report)
         _save_identities(
             identity,
             truncated,
@@ -190,8 +263,8 @@ def _run(args: argparse.Namespace) -> int:
             report,
             library_ids,
         )
-        if args.ingest and report.downloaded:
-            _ingest(args, report)
+        if args.ingest:
+            _ingest(args, report, identity)
 
         if args.json:
             print(json.dumps(_report_json(views, report), ensure_ascii=False, indent=2))
@@ -276,6 +349,16 @@ def _save_identities(
         identity.save_version_groups(kept_families, resolved_ids=resolved_groups)
 
 
+def _compile_titles(patterns: Sequence[str]) -> list[re.Pattern[str]]:
+    """把 ``--title`` 编译成不区分大小写的正则。
+
+    用正则而不是精确匹配：标题里的连字符有 ``-``/``‐``（U+2010）两种、冒号有全角半角，
+    精确匹配会因为一个不可见字符不同就选不中。子串匹配又太糙，``chunk`` 会误中
+    ``Chunk-Caches`` 这类缓存论文。
+    """
+    return [re.compile(pattern, re.IGNORECASE) for pattern in patterns]
+
+
 def _resolve_selection(
     args: argparse.Namespace, views: Sequence[CandidateView]
 ) -> list[int] | None:
@@ -290,6 +373,16 @@ def _resolve_selection(
             # 语法在联网前查过了，能走到这里只剩越界
             print(f"[错误] {exc}", file=sys.stderr)
             return None
+
+    patterns = _compile_titles(args.title) if getattr(args, "title", None) else []
+    if patterns:
+        # 标题命中也得能下载：否则报告里全是"选了却没下"，看不出是筛选错了还是撞上合规墙
+        return [
+            view.index
+            for view in views
+            if view.can_download
+            and any(pattern.search(view.title) for pattern in patterns)
+        ][: args.max_download]
 
     return [view.index for view in views if view.can_download][: args.max_download]
 
@@ -331,15 +424,36 @@ def _download(
     return report
 
 
-def _ingest(args: argparse.Namespace, report) -> None:  # noqa: ANN001 — BatchReport
+def _record_files(identity, report) -> None:  # noqa: ANN001 — IdentityStore | None, BatchReport
+    """把"这份 PDF 是哪篇论文"写进库。
+
+    入库时若不提供这个映射，M5 会按文件哈希另算 ``paper_id``，而 ``paper_id`` 由
+    DOI/arXiv/标题派生——同一篇论文于是有两个身份：身份表一个、``papers`` 表一个。
+    "这篇在不在库里"随即答错，去重也跟着失效。
+    """
+    if identity is None:
+        return
+    for item in report.downloaded:
+        if item.file_path is None or not item.sha256:
+            continue
+        identity.save_file(item.paper_id, sha256=item.sha256, local_path=item.file_path)
+
+
+def _ingest(args: argparse.Namespace, report, identity=None) -> str | None:  # noqa: ANN001 — BatchReport
+    """解析入库并返回新版本号；没有可入的文件时返回 ``None``。"""
+    from paper_evidence_qa.discover.batch import registered_files_in
     from paper_evidence_qa.ingest.models import IngestOptions, IngestRequest
     from paper_evidence_qa.ingest.pypdf_parser import PypdfParser
     from paper_evidence_qa.ingest.service import IngestService
     from paper_evidence_qa.storage.kb_store import KBStore
 
     downloaded = [item for item in report.downloaded if item.file_path is not None]
-    if not downloaded:
-        return
+    # 之前几轮下好、这一轮没动的 PDF 也要进本版：否则"库里 18 篇"变成"最新版只有这一批"
+    earlier = registered_files_in(
+        Path(args.save_dir), identity.load_files() if identity is not None else {}
+    )
+    if not downloaded and not earlier:
+        return None
 
     store = KBStore(args.db)
     try:
@@ -348,7 +462,8 @@ def _ingest(args: argparse.Namespace, report) -> None:  # noqa: ANN001 — Batch
             for row in store.list_papers()
         ]
         files, paper_ids, missing = accumulate_files(
-            existing, [(item.file_path, item.paper_id) for item in downloaded]
+            existing,
+            [(item.file_path, item.paper_id) for item in downloaded] + earlier,
         )
         if missing:
             print(
@@ -359,7 +474,8 @@ def _ingest(args: argparse.Namespace, report) -> None:  # noqa: ANN001 — Batch
                 print(f"  - {path}", file=sys.stderr)
         reused = len(files) - len(downloaded)
         print(
-            f"\n[入库] 累积建版：已有 {reused} 篇 + 本批 {len(downloaded)} 篇 = {len(files)} 个文件",
+            f"\n[入库] 累积建版：库内已有 {reused} 篇 + 本批下载 {len(downloaded)} 篇"
+            f" = {len(files)} 个文件",
             file=sys.stderr,
         )
         print("       每批都重解析全量，是为了让一个版本对应一份完整快照", file=sys.stderr)
@@ -390,6 +506,8 @@ def _ingest(args: argparse.Namespace, report) -> None:  # noqa: ANN001 — Batch
                 f"[落库] {args.db} ← {result.kb_version.kb_version}"
                 f"（{len(result.papers)} 篇 / {len(result.chunks)} 块）"
             )
+            return result.kb_version.kb_version
+        return None
     finally:
         store.close()
 
@@ -492,7 +610,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pick", default=None,
-        help="要下载的序号，如 1,3-5（需配合 --download）",
+        help="要下载的序号，如 1,3-5（需配合 --download；序号只对本次运行有效）",
+    )
+    parser.add_argument(
+        "--title", action="append", metavar="PATTERN", default=None,
+        help="按标题正则选（不区分大小写，可重复给多个）。序号两次运行之间会漂移，"
+             "要复现\"上次选的那几篇\"请用标题",
     )
     parser.add_argument("--download", action="store_true", help="执行下载")
     parser.add_argument(
@@ -508,6 +631,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="单次下载的读写超时秒数（默认 60；arXiv 忙时 30 秒会误判为失败）",
     )
     parser.add_argument("--ingest", action="store_true", help="下载后解析入库（需 --db）")
+    parser.add_argument(
+        "--ingest-only", action="store_true",
+        help="不联网，直接用已登记的 PDF 重建一版（换了 --chunk-size 时用这个）",
+    )
     parser.add_argument("--db", type=Path, default=None, help="知识库路径；提供则复用身份并落库")
     parser.add_argument("--save-dir", type=Path, default=DEFAULT_SAVE_DIR, help="PDF 保存目录")
     parser.add_argument("--chunk-size", type=int, default=1200, help="入库分块大小")

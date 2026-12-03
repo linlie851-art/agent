@@ -60,6 +60,16 @@ CREATE TABLE IF NOT EXISTS version_groups (
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS paper_files (
+    paper_id   TEXT PRIMARY KEY,
+    sha256     TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    saved_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_files_sha
+    ON paper_files(sha256);
 """
 
 
@@ -289,6 +299,40 @@ class IdentityStore:
                         now,
                     ),
                 )
+
+    def save_file(self, paper_id: str, *, sha256: str, local_path: str | Path) -> None:
+        """登记"这份 PDF 属于哪篇论文"。
+
+        没有这层记录时，入库只能按文件哈希另算 ``paper_id``，而 ``paper_id`` 由
+        DOI/arXiv/标题派生——同一篇论文于是有两个 ID：身份表里一个、``papers``
+        表里另一个。"这篇在不在库里"随即答错，去重也跟着失效。
+
+        内容寻址下同一篇重下会得到同一个文件名，所以按 ``paper_id`` 覆盖即可，
+        不必攒历史（要看历史去 ``download_records``）。
+        """
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO paper_files (paper_id, sha256, local_path, saved_at)
+                VALUES (?,?,?,?)
+                ON CONFLICT(paper_id) DO UPDATE SET
+                    sha256     = excluded.sha256,
+                    local_path = excluded.local_path,
+                    saved_at   = excluded.saved_at
+                """,
+                (paper_id, sha256, str(local_path), _utc_now()),
+            )
+
+    def load_files(self) -> dict[str, str]:
+        """返回 ``sha256 -> paper_id``。
+
+        以哈希为键而不是路径：路径会随 ``--save-dir`` 变，哈希只随内容变，
+        而"这份内容是哪篇论文"正是要问的问题。
+        """
+        return {
+            row["sha256"]: row["paper_id"]
+            for row in self._conn.execute("SELECT sha256, paper_id FROM paper_files")
+        }
 
     # ---------- 读取 ----------
 

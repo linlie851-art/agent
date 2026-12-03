@@ -328,3 +328,50 @@ def test_version_group_id_survives_rounds(tmp_path: Path) -> None:
         assert resolved["vgr_00000000000000ff"] == "vgr_00000000000000aa"
     finally:
         store.close()
+
+
+# ---- 文件映射：一份 PDF 属于哪篇论文 ----
+
+
+def test_file_link_roundtrip(tmp_path: Path):
+    """下载完就要记下"这个文件是哪篇"，否则入库时只能按哈希另算一套 ID。"""
+    store = IdentityStore(tmp_path / "kb.sqlite3")
+    try:
+        store.save_file("ppr_0000000000000001", sha256="a" * 64, local_path="data/files/a.pdf")
+
+        links = store.load_files()
+    finally:
+        store.close()
+
+    assert links["a" * 64] == "ppr_0000000000000001"
+
+
+def test_file_link_is_idempotent(tmp_path: Path):
+    """同一篇重下（内容寻址同名）只该有一行，不该越攒越多。"""
+    store = IdentityStore(tmp_path / "kb.sqlite3")
+    try:
+        store.save_file("ppr_0000000000000001", sha256="a" * 64, local_path="data/files/a.pdf")
+        store.save_file("ppr_0000000000000001", sha256="a" * 64, local_path="data/files/a.pdf")
+
+        rows = store._conn.execute("SELECT COUNT(*) FROM paper_files").fetchone()[0]
+    finally:
+        store.close()
+
+    assert rows == 1
+
+
+def test_file_link_survives_existing_database(tmp_path: Path):
+    """存量库打开后要能自动长出这张表，不能要求用户重建库。"""
+    db = tmp_path / "kb.sqlite3"
+    IdentityStore(db).close()  # 先建库，模拟"表还没加之前"的库
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE IF EXISTS paper_files")
+    conn.commit()
+    conn.close()
+
+    store = IdentityStore(db)
+    try:
+        store.save_file("ppr_0000000000000001", sha256="b" * 64, local_path="x.pdf")
+        assert store.load_files()["b" * 64] == "ppr_0000000000000001"
+    finally:
+        store.close()

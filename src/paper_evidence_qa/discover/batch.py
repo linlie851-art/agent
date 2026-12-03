@@ -185,6 +185,27 @@ def _download_one(
     return item
 
 
+def registered_files_in(
+    save_dir: Path, known: Mapping[str, str]
+) -> list[tuple[Path, str]]:
+    """``save_dir`` 里**已经登记过**的 PDF：``(路径, paper_id)``。
+
+    为什么不能只看"本批下了什么"：一份 PDF 可能在上一轮就下好了，这一轮换了查询
+    又选中它（内容寻址同名，不会重复占用磁盘）。若只把本批当输入，这些早就存在的
+    文件就被漏出新建的版本——库里的论文数看着涨，检索范围反而缩了。
+
+    ``known`` 是 ``sha256 -> paper_id``；文件名就是 sha256，所以拿 ``stem`` 查。
+    查不到的不返回：目录里可能有手工丢进来的、或上一次试验遗留的文件，误收进来
+    会让语料混进与研究问题无关的论文。
+    """
+    found: list[tuple[Path, str]] = []
+    for path in sorted(Path(save_dir).glob("*.pdf")):
+        paper_id = known.get(path.stem)
+        if paper_id:
+            found.append((path, paper_id))
+    return found
+
+
 def accumulate_files(
     existing: Sequence[tuple[str, str]],
     new: Sequence[tuple[Path, str]],
@@ -292,6 +313,7 @@ __all__ = [
     "ItemStatus",
     "accumulate_files",
     "attach_ingest",
+    "registered_files_in",
     "run_batch",
     "summarize",
 ]
