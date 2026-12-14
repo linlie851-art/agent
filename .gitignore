@@ -35,3 +35,8 @@ kb*.sqlite3.bak-*
 
 # WorkBuddy 工作区数据（AI 协作记忆等，不入库）
 .workbuddy/
+
+# AI 协作工具的运行日志与生成产物（工具状态、导出稿、过程笔记，不入库）
+.slidep/
+output/
+ppt_report/
