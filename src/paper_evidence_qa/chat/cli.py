@@ -43,7 +43,7 @@ HELP_TEXT = """可用命令：
   /trace on|off    每次工具调用是否打印出来（默认 on）
   /history         本次会话聊了几轮
   /reset           清空对话，忘掉上下文（库和文件不受影响）
-  /confirm on|off  下载/入库前是否需要你点头（默认 on）
+  /confirm on|off  下载/入库前是否需要你点头（默认 off，直接执行）
   /help            显示这段帮助
   /exit            退出（Ctrl-D 也行）
 
@@ -73,6 +73,7 @@ def main(
         attempts=args.attempts,
         notify=lambda message: print(f"  {message}", file=sys.stderr),
     )
+    confirm = _default_confirm(args)
     try:
         agent = build_agent(
             ctx,
@@ -80,7 +81,7 @@ def main(
             tools=tools,
             max_steps=args.max_steps,
             max_tool_calls=args.max_tool_calls,
-            confirm=None if args.yes else _make_confirm(args.assume_no),
+            confirm=confirm,
             trace=(lambda line: print(f"  {line}", file=sys.stderr)) if args.trace else None,
         )
     except ValueError as exc:
@@ -89,7 +90,7 @@ def main(
         ctx.close()
         return EXIT_CONFIG
 
-    state = {"confirm": not args.yes, "trace": bool(args.trace)}
+    state = {"confirm": confirm is not None, "trace": bool(args.trace)}
     try:
         if args.question:
             return _once(agent, " ".join(args.question), args=args)
@@ -272,6 +273,23 @@ def _print_tools(agent: ChatAgent) -> None:
 # ---------------------------------------------------------------- 确认门
 
 
+def _default_confirm(args: argparse.Namespace) -> Callable[[ToolCall], bool] | None:
+    """默认不设确认门，写操作直接执行。
+
+    2026-12-04 按用户要求改：连续下第二、第三篇时逐次 y/N 只是打断，
+    而"下哪几篇"在上一步的输出里已经写明。想恢复逐次确认就用 ``--confirm``，
+    REPL 里也能用 ``/confirm on`` 临时打开。
+
+    ``--yes`` 保留且优先级最高：显式声明"绝不询问"，旧脚本不会因为
+    这次默认值变更而多出一句提问。
+    """
+    if args.yes:
+        return None
+    if args.confirm or args.assume_no:
+        return _make_confirm(args.assume_no)
+    return None
+
+
 def _make_confirm(assume_no: bool) -> Callable[[ToolCall], bool]:
     """下载/入库前问一句。
 
@@ -323,12 +341,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"一轮对话最多几次工具调用（默认 {MAX_TOOL_CALLS}）",
     )
     parser.add_argument(
+        "--confirm", action="store_true",
+        help="下载/入库前逐次确认（默认不问，直接执行）",
+    )
+    parser.add_argument(
         "--yes", action="store_true",
-        help="下载/入库不再逐次确认（批处理用；会真的写磁盘和花时间编码）",
+        help="不逐次确认（默认已是如此；保留此参数以兼容旧命令）",
     )
     parser.add_argument(
         "--assume-no", action="store_true",
-        help="非交互环境下默认拒绝写操作（配合 --yes 时以 --yes 为准）",
+        help="配合 --confirm 用于非交互环境：读不到人话时按拒绝处理",
     )
     parser.add_argument("--trace", action="store_true", help="打印每次工具调用与返回")
     parser.add_argument("--json", action="store_true", help="单次问答时输出 JSON")

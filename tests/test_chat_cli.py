@@ -222,3 +222,90 @@ class TestConfirmGate:
         monkeypatch.setattr("builtins.input", interrupt)
 
         assert _make_confirm(assume_no=False)(ToolCall("c1", "download_papers", {})) is False
+
+
+def gated_tool(calls: list[dict]) -> Tool:
+    """受确认门管辖的写操作工具（``download_papers``）。"""
+
+    def handler(**kwargs):
+        calls.append(kwargs)
+        return ToolResult(True, "已下载 1 篇", {})
+
+    return Tool(
+        "download_papers",
+        "下载",
+        {
+            "type": "object",
+            "properties": {"indices": {"type": "array"}},
+            "required": ["indices"],
+        },
+        handler,
+    )
+
+
+class TestConfirmOffByDefault:
+    """默认不再逐次确认（用户要求：下第二篇时不要问 y/N）。
+
+    确认门本身没删，只是默认关闭：``--confirm`` 仍能开回来，
+    ``--assume-no`` 与 REPL 的 ``/confirm on`` 都保留。
+    """
+
+    def _chat(self) -> FakeChat:
+        return FakeChat(
+            ChatResult(
+                content="",
+                model="fake-model",
+                finish_reason="tool_calls",
+                tool_calls=(ToolCall("c1", "download_papers", {"indices": [2]}),),
+            ),
+            reply("下载完成"),
+        )
+
+    def test_download_runs_without_prompt(
+        self, tmp_path, monkeypatch, capsys, env_file
+    ) -> None:
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "builtins.input", lambda prompt="": pytest.fail("默认不该弹确认")
+        )
+
+        code = main(
+            ["下载第二篇", "--db", str(tmp_path / "kb.sqlite3"), "--env-file", env_file],
+            chat=self._chat(),
+            tools=[gated_tool(calls)],
+        )
+
+        assert code == EXIT_OK
+        assert calls == [{"indices": [2]}]
+
+    def test_confirm_flag_asks_and_allows(
+        self, tmp_path, monkeypatch, capsys, env_file
+    ) -> None:
+        calls: list[dict] = []
+        monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+        code = main(
+            ["下载第二篇", "--confirm", "--db", str(tmp_path / "kb.sqlite3"),
+             "--env-file", env_file],
+            chat=self._chat(),
+            tools=[gated_tool(calls)],
+        )
+
+        assert code == EXIT_OK
+        assert calls == [{"indices": [2]}]
+
+    def test_confirm_flag_honours_no(
+        self, tmp_path, monkeypatch, capsys, env_file
+    ) -> None:
+        calls: list[dict] = []
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+        code = main(
+            ["下载第二篇", "--confirm", "--db", str(tmp_path / "kb.sqlite3"),
+             "--env-file", env_file],
+            chat=self._chat(),
+            tools=[gated_tool(calls)],
+        )
+
+        assert code == EXIT_OK
+        assert calls == []

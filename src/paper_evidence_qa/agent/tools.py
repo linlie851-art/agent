@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,6 +45,27 @@ MAX_DOWNLOAD_PER_CALL = 10
 超过就让它分批，比事后解释为什么卡住容易得多。"""
 
 MAX_SEARCH_LIMIT = 50
+
+SECONDS_PER_CHUNK = 0.8
+"""单块编码耗时（RTX 4060 8GB / BGE-M3 / batch_size=8 实测 0.79 秒）。
+
+只用来给用户一个真实预期。写常数确实不优雅，但"这台机器上的实测值"恰是这里
+唯一有用的信息——换成"取决于硬件"等于什么都没说，用户还是不知道该等还是该杀进程。
+"""
+
+
+def encode_notice(*, pending: int, total: int) -> str:
+    """第一次提问要补建向量时，提前告诉用户要等多久。
+
+    不给这句话的后果是实测过的：光标停在加载条后面十几分钟，看起来跟卡死一样。
+    另外必须说明"期间没有输出"——否则用户无从区分"在干活"和"进程挂了"。
+    """
+    seconds = pending * SECONDS_PER_CHUNK
+    cost = f"约 {seconds:.0f} 秒" if seconds < 60 else f"约 {seconds / 60:.0f} 分钟"
+    return (
+        f"[向量] 本版本 {total} 块里有 {pending} 块还没有向量，要编码 {cost}"
+        f"（每块约 {SECONDS_PER_CHUNK} 秒，期间没有输出，别关窗口）…"
+    )
 
 
 class ToolArgumentError(ValueError):
@@ -322,7 +344,18 @@ class ToolContext:
 # ---------------------------------------------------------------- 五个工具
 
 
-def _status(ctx: ToolContext) -> ToolResult:
+MAX_STATUS_TITLES = 100
+"""一次 ``library_status`` 最多列多少篇标题。
+
+上限存在的唯一理由是防极端情况把 prompt 撑爆，不是"少列几篇更好"。
+实测 20 篇全列约 1.6k 字符，完全付得起——2026-12-03 曾硬编码 15 条，
+结果用户说"全部列出来"时模型答"我拿不到剩下 5 篇的名字，也不能自己编"。
+**工具返回值是模型关于库的唯一事实来源，这里截断等于把请求判死。**
+超过上限时必须给出 ``offset`` 续看的方式，不能只留一句"…另有 N 篇"。
+"""
+
+
+def _status(ctx: ToolContext, *, offset: int = 0) -> ToolResult:
     version = ctx.latest_version()
     if version is None:
         return ToolResult(
@@ -338,28 +371,55 @@ def _status(ctx: ToolContext) -> ToolResult:
     # 标题在身份表里，不在 papers 表——papers 只记哈希/页数/块数。
     # 不 join 的话清单会长这样："ppr_09c2ef55257d6200"，模型没法转述给人。
     meta = ctx.identity.load_metadata([row["paper_id"] for row in papers])
-    titles = []
-    for row in papers[:15]:
+
+    total = len(papers)
+    if offset < 0:
+        raise ToolArgumentError("offset 不能为负")
+    if total == 0:
+        return ToolResult(
+            True,
+            f"当前版本 {version} 里没有论文（0 块）。先 search_papers 找论文入库。",
+            {"papers": 0, "chunks": 0, "kb_version": version},
+        )
+    if offset >= total:
+        return ToolResult.failure(
+            f"offset={offset} 超出范围：库里共 {total} 篇，最大 offset 是 {total - 1}。"
+        )
+
+    window = papers[offset : offset + MAX_STATUS_TITLES]
+    lines = []
+    for row in window:
         info = meta.get(row["paper_id"])
         name = (info.title if info and info.title else None) or row["paper_id"]
         year = f" ({info.year})" if info and info.year else ""
-        titles.append(f"  - {name[:70]}{year}")
-    more = f"\n  …另有 {len(papers) - 15} 篇" if len(papers) > 15 else ""
+        lines.append(f"  - {name}{year}")
+
+    stop = offset + len(window)
+    span = f"第 {offset + 1}-{stop} 篇，共 {total} 篇"
+    tail = ""
+    if stop < total:
+        tail = (
+            f"\n  还有 {total - stop} 篇没列出来：再调一次 library_status 传 "
+            f"offset={stop} 就能看到。不要对用户说'拿不到'。"
+        )
 
     content = (
-        f"本地知识库：{len(papers)} 篇论文，{len(chunks)} 块，"
-        f"当前版本 {version}，已登记 PDF {files} 个。\n论文清单：\n"
-        + "\n".join(titles)
-        + more
+        f"本地知识库：{total} 篇论文，{len(chunks)} 块，"
+        f"当前版本 {version}，已登记 PDF {files} 个。\n"
+        f"论文清单（{span}）：\n"
+        + "\n".join(lines)
+        + tail
     )
     return ToolResult(
         True,
         content,
         {
-            "papers": len(papers),
+            "papers": total,
             "chunks": len(chunks),
             "kb_version": version,
             "files": files,
+            "offset": offset,
+            "returned": len(window),
         },
     )
 
@@ -834,9 +894,19 @@ def _ask(ctx: ToolContext, **arguments: Any) -> ToolResult:
         ctx._vector = VectorStore(ctx.db)
 
     _, chunks = ctx.kb.load_kb(version)
+    # 先算清"要补多少块"再动手：这一步是毫秒级的读，而后面那次 encode 是十几分钟。
+    # 不先算，用户就只能盯着一个不动的光标猜还在不在跑（2026-12-03 实测就是这样）。
+    pending = ctx._vector.pending_chunk_ids(
+        version, [chunk.chunk_id for chunk in chunks], model_name=ctx._embedder.model_name
+    )
+    if pending:
+        ctx.notify(encode_notice(pending=len(pending), total=len(chunks)))
+    started = time.perf_counter()
     report = index_chunks(ctx._vector, ctx._embedder, chunks, kb_store=ctx.kb)
     if not report.is_noop:
-        ctx.notify(f"[向量] 新版本 {version} 编码 {report.embedded} 块…")
+        ctx.notify(
+            f"[向量] 编码完成：{report.embedded} 块，用时 {time.perf_counter() - started:.0f} 秒"
+        )
 
     if ctx._retriever is None or getattr(ctx._retriever, "kb_version", None) != version:
         ctx._retriever = Retriever(
@@ -1010,9 +1080,25 @@ def build_tools(ctx: ToolContext) -> list[Tool]:
     return [
         Tool(
             name="library_status",
-            description="查看本地知识库：有多少篇论文、多少块、当前版本号、已登记 PDF 数。不联网。",
-            parameters={"type": "object", "properties": {}, "required": []},
-            handler=lambda **kw: _status(ctx),
+            description=(
+                "查看本地知识库：有多少篇论文、多少块、当前版本号、已登记 PDF 数，"
+                "并**列出论文标题**（一次最多 100 篇）。不联网。"
+                "用户要看全部文献时就调这个；超过 100 篇时按返回里的 offset 再调一次拿剩下的。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "offset": {
+                        "type": "integer",
+                        "description": (
+                            "从第几篇开始列（0 起，默认 0）。"
+                            "上一次返回里说'还有 N 篇没列出来'时，传它给的 offset 继续看。"
+                        ),
+                    }
+                },
+                "required": [],
+            },
+            handler=lambda **kw: _status(ctx, **kw),
         ),
         Tool(
             name="search_papers",

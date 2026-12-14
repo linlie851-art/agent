@@ -567,6 +567,106 @@ class TestStatus:
         assert "search_papers" in result.content
 
 
+def stub_status_ctx(titles: list[str]) -> SimpleNamespace:
+    """``_status`` 只用 kb/identity 的四个读方法，用桩比造整个库快得多。"""
+    papers = [{"paper_id": f"ppr_{i:04d}"} for i in range(len(titles))]
+    meta = {
+        f"ppr_{i:04d}": SimpleNamespace(title=title, year=2025, authors=[])
+        for i, title in enumerate(titles)
+    }
+    return SimpleNamespace(
+        latest_version=lambda: "kb_test",
+        kb=SimpleNamespace(
+            list_papers=lambda: papers,
+            load_kb=lambda version: (None, [object() for _ in papers]),
+        ),
+        identity=SimpleNamespace(
+            load_files=lambda: [object() for _ in papers],
+            load_metadata=lambda ids: {pid: meta[pid] for pid in ids if pid in meta},
+        ),
+    )
+
+
+class TestStatusListing:
+    """工具返回值是模型关于"库里有什么"的唯一事实来源。
+
+    2026-12-03 实测：库里 20 篇，``library_status`` 只列前 15 条，用户说"全部列出来"，
+    模型只能回答"我拿不到剩下 5 篇的名字，也不能自己编"。展示层省下的那 5 行，
+    换来的是一次无法完成的请求——用户没有办法把清单要全，模型也没有第二条路。
+    """
+
+    def test_lists_every_paper_not_just_first_fifteen(self) -> None:
+        from paper_evidence_qa.agent.tools import _status
+
+        titles = [f"Paper number {i}" for i in range(20)]
+        result = _status(stub_status_ctx(titles))
+
+        assert result.ok
+        for title in titles:
+            assert title in result.content
+        assert "另有" not in result.content, "不该再出现'…另有 N 篇'这种断了出路的省略"
+
+    def test_long_title_is_not_cut_at_seventy_chars(self) -> None:
+        """标题被砍到 70 字后无法辨认，也没法当 ``ask_library(paper=…)`` 的检索词。"""
+        from paper_evidence_qa.agent.tools import _status
+
+        title = "A Reality Check on Context Utilisation for Retrieval-Augmented Generation"
+        assert len(title) > 70
+        result = _status(stub_status_ctx([title]))
+
+        assert title in result.content
+
+    def test_offset_lists_the_remainder(self) -> None:
+        from paper_evidence_qa.agent.tools import _status
+
+        titles = [f"Paper number {i}" for i in range(20)]
+        result = _status(stub_status_ctx(titles), offset=15)
+
+        assert result.ok
+        assert "Paper number 19" in result.content
+        assert "Paper number 0" not in result.content
+
+    def test_offset_beyond_end_fails_with_real_total(self) -> None:
+        from paper_evidence_qa.agent.tools import _status
+
+        result = _status(stub_status_ctx(["Only one"]), offset=5)
+
+        assert not result.ok
+        assert "1" in result.content
+
+
+class TestEncodeNotice:
+    """第一次提问要补建整版向量时，提示必须给对时间。
+
+    2026-12-03 实测：库里 20 篇/932 块，向量 0 行，提示写"加载 BGE-M3（首次约 10 秒）"，
+    用户看到的却是加载条走完后**十几分钟零输出**。给了错的时间比不给更糟——
+    用户会判断成卡死，然后杀掉进程，而那 12 分钟的活白干。
+    """
+
+    def test_full_version_reports_minutes(self) -> None:
+        from paper_evidence_qa.agent.tools import encode_notice
+
+        note = encode_notice(pending=932, total=932)
+
+        assert "932" in note
+        assert "10 秒" not in note
+        assert "分钟" in note
+
+    def test_small_topup_reports_seconds(self) -> None:
+        from paper_evidence_qa.agent.tools import encode_notice
+
+        note = encode_notice(pending=10, total=932)
+
+        assert "秒" in note
+        assert "分钟" not in note
+
+    def test_says_output_is_silent(self) -> None:
+        """不给这句话，用户没法区分"在干活"和"死了"。"""
+        from paper_evidence_qa.agent.tools import encode_notice
+
+        assert "没有输出" in encode_notice(pending=932, total=932)
+
+
 class TestToolSpecs:
     def test_all_five_tools_have_valid_schema_shape(self, tmp_path) -> None:
         """schema 写错不会报错，只会让模型"总是漏一个参数"，很难查。"""
@@ -730,11 +830,11 @@ class TestPaperScopedAsk:
         )
 
         chunks = [
-            SimpleNamespace(paper_id="ppr_a"),
-            SimpleNamespace(paper_id="ppr_a"),
-            SimpleNamespace(paper_id="ppr_b"),
-            SimpleNamespace(paper_id="ppr_b"),
-            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_a1", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_a2", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_b1", paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_b2", paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_b3", paper_id="ppr_b"),
         ]
         ordered = [_hit("ppr_b", 1), _hit("ppr_a", 2), _hit("ppr_b", 3), _hit("ppr_a", 4)]
         seen: list = []
@@ -758,8 +858,9 @@ class TestPaperScopedAsk:
             ctx._kb = _FakeKB(["ppr_a", "ppr_b"], chunks)
             ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
             ctx._retriever = _FakeRetriever(ordered)
-            ctx._embedder = object()
-            ctx._vector = object()
+            # _ask 会先问"还有几块没向量"来估算耗时，桩要给得出答案。
+            ctx._embedder = SimpleNamespace(model_name="fake")
+            ctx._vector = SimpleNamespace(pending_chunk_ids=lambda *a, **kw: [])
             ctx._chat = SimpleNamespace(close=lambda: None)
             ctx._generator = _Generator()
 
@@ -904,11 +1005,11 @@ class TestPaperScopedAsk:
         )
 
         chunks = [
-            SimpleNamespace(paper_id="ppr_a"),
-            SimpleNamespace(paper_id="ppr_a"),
-            SimpleNamespace(paper_id="ppr_b"),
-            SimpleNamespace(paper_id="ppr_b"),
-            SimpleNamespace(paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_a1", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_a2", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_b1", paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_b2", paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_b3", paper_id="ppr_b"),
         ]
         ordered = [_hit("ppr_b", 1), _hit("ppr_a", 2), _hit("ppr_b", 3), _hit("ppr_a", 4)]
         seen: list = []
@@ -932,8 +1033,9 @@ class TestPaperScopedAsk:
             ctx._kb = _FakeKB(["ppr_a", "ppr_b"], chunks)
             ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
             ctx._retriever = _FakeRetriever(ordered)
-            ctx._embedder = object()
-            ctx._vector = object()
+            # _ask 会先问"还有几块没向量"来估算耗时，桩要给得出答案。
+            ctx._embedder = SimpleNamespace(model_name="fake")
+            ctx._vector = SimpleNamespace(pending_chunk_ids=lambda *a, **kw: [])
             ctx._chat = SimpleNamespace(close=lambda: None)
             ctx._generator = _Generator()
 
