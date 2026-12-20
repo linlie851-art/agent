@@ -542,4 +542,5 @@ class TestBuildAgent:
             "download_papers",
             "ingest_papers",
             "ask_library",
+            "compare_papers",
         }

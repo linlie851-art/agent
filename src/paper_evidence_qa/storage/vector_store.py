@@ -55,7 +55,9 @@ class VectorStore:
     """向量存储入口。与 ``KBStore`` / ``IdentityStore`` 可共用同一个 SQLite 文件。"""
 
     def __init__(self, db_path: Path | str) -> None:
-        self._conn = sqlite3.connect(str(db_path))
+        # 跨线程复用：FastAPI 线程池会让同一会话的上下文落在不同线程上，
+        # 默认 check_same_thread=True 会抛 ProgrammingError（sqlite3.threadsafety==3 可安全共享）。
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
@@ -147,6 +149,91 @@ class VectorStore:
         """返回还没向量的 chunk，**保持传入顺序**（顺序决定分批与日志可读性）。"""
         existing = self.existing_chunk_ids(kb_version, model_name=model_name)
         return [cid for cid in _dedupe(chunk_ids) if cid not in existing]
+
+    def find_vector_sources(
+        self,
+        chunk_ids: Sequence[str],
+        *,
+        model_name: str,
+        exclude_version: str,
+    ) -> dict[str, str]:
+        """查每个 chunk_id 在**其他**版本里的向量来源版本。
+
+        返回 ``{chunk_id: source_version}``（按 kb_version 升序取第一个，稳定）。
+        一条（分批）SQL 搞定，避免按"块 × 版本"逐个探测——库里积累几十个版本时
+        后者是几万次查询。chunk_id 相同 ⇒ 文本与策略相同，来源向量可安全复用。
+        不依赖 kb_versions 表（VectorStore 可脱离 KBStore 单独使用）。
+        """
+        ids = list(_dedupe(chunk_ids))
+        if not ids:
+            return {}
+        result: dict[str, str] = {}
+        batch = 500
+        for start in range(0, len(ids), batch):
+            part = ids[start : start + batch]
+            placeholders = ",".join("?" * len(part))
+            rows = self._conn.execute(
+                f"""
+                SELECT chunk_id AS cid, kb_version AS ver
+                  FROM chunk_embeddings
+                 WHERE model_name = ?
+                   AND kb_version != ?
+                   AND chunk_id IN ({placeholders})
+                 ORDER BY kb_version ASC
+                """,
+                [model_name, exclude_version, *part],
+            ).fetchall()
+            for row in rows:
+                if row["cid"] not in result:
+                    result[row["cid"]] = row["ver"]
+        return result
+
+    def copy_vectors_from(
+        self,
+        source_version: str,
+        target_version: str,
+        chunk_ids: Sequence[str],
+        *,
+        model_name: str,
+    ) -> int:
+        """把 ``source_version`` 里指定 chunk 的向量复制到 ``target_version``。
+
+        为什么需要：加一篇论文会生成新 ``kb_version``，而旧论文的 chunk_id 由内容
+        哈希确定性派生、跨版本不变。向量表主键含 kb_version，换版本后旧向量会被
+        ``pending_chunk_ids`` 误判为缺失，导致每加一篇都全库重编码（十几分钟）。
+        按 chunk_id 复制旧向量到新版本，让真正的 pending 只剩新增块。
+
+        chunk_id 相同 ⇒ 原文与分块策略相同（id 由 内容哈希+策略+序号 派生），
+        因此向量可安全复用。用 SQL ``INSERT ... SELECT`` 批量复制，毫秒级、不落模型。
+        返回实际复制行数；目标已有的 chunk 不覆盖（幂等）。
+        """
+        ids = list(_dedupe(chunk_ids))
+        if not ids:
+            return 0
+        now = _utc_now()
+        copied = 0
+        with self._conn:
+            for chunk_id in ids:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO chunk_embeddings
+                        (kb_version, chunk_id, model_name, dimension, vector, embedded_at)
+                    SELECT ?, chunk_id, model_name, dimension, vector, ?
+                      FROM chunk_embeddings
+                     WHERE kb_version = ? AND chunk_id = ? AND model_name = ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM chunk_embeddings
+                            WHERE kb_version = ? AND chunk_id = ? AND model_name = ?
+                       )
+                    """,
+                    (
+                        target_version, now,
+                        source_version, chunk_id, model_name,
+                        target_version, chunk_id, model_name,
+                    ),
+                )
+                copied += cur.rowcount
+        return copied
 
     def load_matrix(
         self,

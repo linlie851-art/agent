@@ -48,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kb-version", default=None, help="指定知识库版本，默认取最新")
     parser.add_argument("--no-save", action="store_true", help="不把本次问答写入 answers 表")
     parser.add_argument("--show-evidence", action="store_true", help="额外打印证据原文片段")
+    parser.add_argument(
+        "--hyde", action="store_true",
+        help="开启 HyDE：先用生成模型写一段假设性的论文段落，再用它做向量召回（多一次模型调用）",
+    )
     args = parser.parse_args(argv)
 
     # 入口层才读 .env：核心模块仍只认环境变量，否则"密钥从哪来"不可解释。
@@ -87,10 +91,25 @@ def main(argv: list[str] | None = None) -> int:
         if not report.is_noop:
             print(f"[向量] {kb_version} 新编码 {report.embedded} 块（模型 {report.model_name}）")
 
-        hits = Retriever(
+        from paper_evidence_qa.retrieval import HyDEExpander
+
+        hypothesis: list[str] = []
+        retriever = Retriever(
             store, vector_store, kb_version,
             embedder=embedder, metadata_store=identity,
-        ).retrieve(args.question, mode=args.mode, k=args.k)
+            hyde=HyDEExpander(chat) if args.hyde else None,
+        )
+        if args.hyde:
+            print("[HyDE] 用生成模型写假设段落 …")
+        hits = retriever.retrieve(
+            args.question,
+            mode=args.mode,
+            k=args.k,
+            use_hyde=args.hyde,
+            on_hypothesis=hypothesis.append,
+        )
+        if hypothesis:
+            print(f"[HyDE] 假设段落：{hypothesis[0][:160]}")
         print(f"[召回] mode={args.mode} k={args.k} 命中 {len(hits)} 段 · 版本 {kb_version}")
 
         result = AnswerGenerator(chat, max_chars=args.max_chars).answer(

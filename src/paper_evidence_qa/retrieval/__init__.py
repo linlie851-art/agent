@@ -22,6 +22,7 @@ from paper_evidence_qa.retrieval.embedder import (
     resolve_model_dir,
 )
 from paper_evidence_qa.retrieval.fusion import rrf_fuse
+from paper_evidence_qa.retrieval.hyde import HyDEExpander, HyDEError
 from paper_evidence_qa.retrieval.index import IndexReport, index_chunks
 from paper_evidence_qa.retrieval.semantic import Hit, SemanticIndex, semantic_search
 from paper_evidence_qa.retrieval.service import (
@@ -37,6 +38,8 @@ __all__ = [
     "Embedder",
     "EmbeddingError",
     "Hit",
+    "HyDEExpander",
+    "HyDEError",
     "IndexReport",
     "MODE_HYBRID",
     "MODE_SEMANTIC",

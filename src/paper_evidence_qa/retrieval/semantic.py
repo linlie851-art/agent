@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -71,8 +72,13 @@ class Hit:
     def citation_label(self) -> str:
         """一行可读的出处，缺什么就少写什么。
 
-        ``Pipitone 等 (2024), p.3`` → ``(2024), p.3`` → ``p.3`` → ``ppr_xxx``。
+        ``张三 (2024) p.3 块12`` → ``(2024) p.3 块12`` → ``p.3 块12`` → ``ppr_xxx``。
         每一步退化都是真实存在的：4 篇历史论文里只有 1 篇能刮到作者。
+
+        块序号（``chunk_index + 1``，人类可读从 1 起）不可省：同一页常切出多个块，
+        ``Pipitone 等 (2024) p.6`` 这样的标签会让同页两块完全相同，读者分不清
+        ``[1]`` 和 ``[4]`` 指的不是同一段——页码对但定位不了。M11 的"引用可定位率"
+        也依赖它。
         """
         parts: list[str] = []
         if self.authors:
@@ -89,6 +95,8 @@ class Hit:
                 else f"pp.{self.page_from}-{self.page_to}"
             )
             parts.append(pages)
+        # 块序号区分同页多块；chunk_index 从 0 起，展示从 1 起
+        parts.append(f"块{self.chunk_index + 1}")
         return " ".join(parts)
 
 
@@ -143,6 +151,29 @@ class SemanticIndex:
     @property
     def ids(self) -> list[str]:
         return list(self._ids)
+
+    def subset(self, chunk_ids: Collection[str]) -> "SemanticIndex":
+        """只保留给定 ``chunk_id`` 的行，返回新的索引视图。
+
+        类别过滤必须在打分前取子集，而不是全库取 top-k 再筛论文：子集外的块
+        可能占满 top-k，筛完一条不剩。矩阵只有几十 MB，按行索引复制代价可忽略。
+        """
+        keep = set(chunk_ids)
+        positions = [i for i, chunk_id in enumerate(self._ids) if chunk_id in keep]
+        if len(positions) == len(self._ids):
+            return self
+        if not positions:
+            width = self._matrix.shape[1] if self._matrix.ndim == 2 else 0
+            matrix = np.zeros((0, width), dtype=np.float32)
+        else:
+            matrix = self._matrix[positions]
+        return SemanticIndex(
+            kb_version=self.kb_version,
+            model_name=self.model_name,
+            ids=[self._ids[i] for i in positions],
+            matrix=matrix,
+            kb_store=self._kb_store,
+        )
 
     def score(self, query_vector: np.ndarray) -> np.ndarray:
         """返回每一行与查询的余弦分数。"""

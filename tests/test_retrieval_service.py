@@ -423,3 +423,96 @@ class TestHitMetadata:
 
         assert hits
         assert all(hit.title == "标题" for hit in hits)
+
+
+# ---------------------------------------------------------------- 类别范围过滤
+
+SCOPED_QUERY = "scoped query"
+
+
+def _build_scoped(tmp_path):
+    db = tmp_path / "scoped.db"
+    kb_store, vec_store = _CountingKBStore(db), VectorStore(db)
+    chunks = [
+        make_chunk(
+            chunk_id="chk_a01", paper_id="ppr_aaa", kb_version=KB, chunk_index=0,
+            text="检索增强生成 chunk 大小实验", char_start=0, char_end=14,
+            source_file_sha256="a" * 64, locator={"page_from": 1, "page_to": 1},
+        ),
+        make_chunk(
+            chunk_id="chk_a02", paper_id="ppr_aaa", kb_version=KB, chunk_index=1,
+            text="金融因子模型与行业轮动", char_start=0, char_end=10,
+            source_file_sha256="a" * 64, locator={"page_from": 2, "page_to": 2},
+        ),
+        make_chunk(
+            chunk_id="chk_b01", paper_id="ppr_bbb", kb_version=KB, chunk_index=0,
+            text="检索增强生成 检索增强生成 长上下文", char_start=0, char_end=18,
+            source_file_sha256="b" * 64, locator={"page_from": 1, "page_to": 1},
+        ),
+    ]
+    kb_store.save_ingest(
+        SimpleNamespace(kb_version=_kb_version(KB, len(chunks)), papers=[], chunks=chunks)
+    )
+    ids = [chunk.chunk_id for chunk in chunks]
+    vectors = np.array(
+        [[0.9, 0.1, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    vec_store.save_vectors(KB, ids, vectors, model_name=MODEL)
+    embedder = _FakeEmbedder({SCOPED_QUERY: [1, 0, 0, 0], "检索增强生成": [1, 0, 0, 0]})
+    wrapped = _CountingVectorStore(vec_store)
+    retriever = Retriever(kb_store, wrapped, KB, embedder=embedder, model_name=MODEL)
+    return retriever, kb_store, embedder, wrapped, db
+
+
+class TestPaperScope:
+    def test_semantic_scope_ranks_only_subset(self, tmp_path) -> None:
+        """ppr_bbb 的全库相似度最高（1.0），但类别过滤后不应出现。"""
+        retriever, *_ = _build_scoped(tmp_path)
+
+        hits = retriever.retrieve(SCOPED_QUERY, k=3, paper_scope={"ppr_aaa"})
+
+        assert [hit.chunk_id for hit in hits] == ["chk_a01", "chk_a02"]
+
+    def test_hybrid_scope_filters_both_routes(self, tmp_path) -> None:
+        retriever, *_ = _build_scoped(tmp_path)
+
+        hits = retriever.retrieve(
+            "检索增强生成", mode=MODE_HYBRID, k=5, paper_scope={"ppr_aaa"}
+        )
+
+        assert hits
+        assert all(hit.paper_id == "ppr_aaa" for hit in hits)
+        assert "chk_b01" not in {hit.chunk_id for hit in hits}
+
+    def test_scoped_bm25_is_built_on_subset_corpus(self, tmp_path) -> None:
+        retriever, *_ = _build_scoped(tmp_path)
+        retriever.retrieve("检索增强生成", mode=MODE_HYBRID, k=3, paper_scope={"ppr_aaa"})
+
+        scoped = retriever._scoped_bm25[frozenset({"ppr_aaa"})]
+        assert len(scoped) == 2
+
+    def test_scope_cache_reuses_chunks_and_index(self, tmp_path) -> None:
+        retriever, kb_store, embedder, *_ = _build_scoped(tmp_path)
+
+        retriever.retrieve(SCOPED_QUERY, k=2, paper_scope={"ppr_aaa"})
+        retriever.retrieve(SCOPED_QUERY, k=2, paper_scope={"ppr_aaa"})
+
+        assert kb_store.load_kb_calls == 1
+        assert embedder.calls == 2
+
+    def test_empty_scope_returns_empty_without_building_index(self, tmp_path) -> None:
+        retriever, kb_store, embedder, wrapped, _ = _build_scoped(tmp_path)
+
+        assert retriever.retrieve(SCOPED_QUERY, paper_scope=set()) == []
+        assert embedder.calls == 0
+        assert kb_store.load_kb_calls == 0
+        assert wrapped.loads == 0
+
+    def test_unknown_version_still_raises_even_with_empty_scope(self, tmp_path) -> None:
+        _, kb_store, embedder, _, db = _build_scoped(tmp_path)
+        retriever = Retriever(
+            kb_store, VectorStore(db), "kb_missing", embedder=embedder, model_name=MODEL
+        )
+        with pytest.raises(KeyError):
+            retriever.retrieve(SCOPED_QUERY, paper_scope=set())

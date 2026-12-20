@@ -58,6 +58,24 @@ class TestRunDiscovery:
         assert [view.index for view in run.views] == list(range(1, len(run.views) + 1))
         assert client.calls, "应该真的向四个源发过请求"
 
+    def test_record_store_receives_retrieval_records(self) -> None:
+        """M10：给 record_store 时，每源一条检索记录要落进去。"""
+        class Recorder:
+            def __init__(self) -> None:
+                self.batches: list[list] = []
+
+            def save_many(self, records) -> int:  # noqa: ANN001, ANN201
+                self.batches.append(list(records))
+                return len(records)
+
+        recorder = Recorder()
+        run_discovery("chunk size retrieval", limit=10, http=http(), record_store=recorder)
+
+        assert recorder.batches, "应该落过至少一批检索记录"
+        all_records = [r for batch in recorder.batches for r in batch]
+        assert all_records
+        assert all(r.source_name for r in all_records)
+
     def test_injected_http_is_not_closed(self) -> None:
         """谁打开谁关闭：注入进来的客户端由调用方负责，这里不能擅自关掉。"""
         client = http()

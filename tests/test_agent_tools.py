@@ -362,6 +362,60 @@ class TestSearchOutput:
         assert all(len(line) < 200 for line in table_lines)
 
 
+class TestPaperPreviewPayload:
+    """每条检索结果都要带界面预览/链接所需的字段（作者/期刊/摘要/DOI/可点链接）。"""
+
+    def test_views_payload_carries_preview_and_links(self, tmp_path, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        from paper_evidence_qa.agent import tools as tools_module
+
+        full = CandidateView(
+            index=1,
+            paper_id="ppr_1",
+            title="Chunking Matters",
+            year=2024,
+            venue="NeurIPS",
+            first_author="Alice Zhang",
+            author_count=3,
+            citation_count=42,
+            pdf_url="https://example.org/paper.pdf",
+            abstract="We study chunk sizes.\n" * 10,
+        )
+        run = run_with([full])
+        run.kept = [
+            SimpleNamespace(
+                paper=SimpleNamespace(doi="10.1234/abc", arxiv_id="2401.00001")
+            )
+        ]
+        monkeypatch.setattr(tools_module, "run_discovery", lambda *a, **kw: run)
+
+        ctx = context(tmp_path)
+        try:
+            result = tools_module._search(ctx, query="chunk")
+        finally:
+            ctx.close()
+
+        entry = result.data["views"][0]
+        assert entry["venue"] == "NeurIPS"
+        assert entry["first_author"] == "Alice Zhang"
+        assert entry["author_count"] == 3
+        assert entry["doi"] == "10.1234/abc"
+        assert entry["abstract"].startswith("We study chunk sizes.")
+        assert [link["label"] for link in entry["links"]] == ["原文 PDF", "DOI", "arXiv"]
+        assert [link["url"] for link in entry["links"]] == [
+            "https://example.org/paper.pdf",
+            "https://doi.org/10.1234/abc",
+            "https://arxiv.org/abs/2401.00001",
+        ]
+
+    def test_non_http_links_are_dropped(self) -> None:
+        """链接只收 http(s)：javascript: 等协议不能进界面 href。"""
+        from paper_evidence_qa.agent.tools import _paper_links
+
+        assert _paper_links(pdf_url="javascript:alert(1)", doi=None, arxiv_id=None) == []
+
+
 class TestIngestBackfillsTitle:
     """入库必须把标题写进身份表，否则"指名提问"永远找不到它。
 
@@ -636,35 +690,38 @@ class TestStatusListing:
 
 
 class TestEncodeNotice:
-    """第一次提问要补建整版向量时，提示必须给对时间。
+    """编码进度提示要说清"待编码块数 + 旧块复用 + 进度可追踪"，不报假时间。
 
-    2026-12-03 实测：库里 20 篇/932 块，向量 0 行，提示写"加载 BGE-M3（首次约 10 秒）"，
-    用户看到的却是加载条走完后**十几分钟零输出**。给了错的时间比不给更糟——
-    用户会判断成卡死，然后杀掉进程，而那 12 分钟的活白干。
+    2026-12-19 实测：启用 GPU 后单块编码从 0.8 秒降到 0.003 秒（快 260 倍），
+    同一份代码在不同设备上差两个数量级，任何单一常数都会在部分设备上骗人。
+    再加上跨版本复用后待编码数远小于整版块数——旧的"N 块约 M 分钟、期间没有输出"
+    提示既夸大块数又夸大时间，已淘汰。真实进度走 /chat/progress 实时推送。
     """
 
-    def test_full_version_reports_minutes(self) -> None:
+    def test_reports_pending_and_total(self) -> None:
         from paper_evidence_qa.agent.tools import encode_notice
 
-        note = encode_notice(pending=932, total=932)
+        note = encode_notice(pending=4, total=1504)
 
-        assert "932" in note
-        assert "10 秒" not in note
-        assert "分钟" in note
+        assert "4" in note  # 真正要编码的块数
+        assert "1504" in note  # 全版块数
+        assert "复用" in note  # 说明旧块不用重编码
 
-    def test_small_topup_reports_seconds(self) -> None:
+    def test_does_not_hardcode_misleading_time(self) -> None:
+        """不报"20分钟/没有输出/别关窗口"这类与设备绑定的假预期。"""
         from paper_evidence_qa.agent.tools import encode_notice
 
-        note = encode_notice(pending=10, total=932)
+        note = encode_notice(pending=4, total=1504)
 
-        assert "秒" in note
         assert "分钟" not in note
+        assert "没有输出" not in note
+        assert "别关窗口" not in note
 
-    def test_says_output_is_silent(self) -> None:
-        """不给这句话，用户没法区分"在干活"和"死了"。"""
+    def test_points_to_live_progress(self) -> None:
+        """提示要告诉用户进度是实时可见的。"""
         from paper_evidence_qa.agent.tools import encode_notice
 
-        assert "没有输出" in encode_notice(pending=932, total=932)
+        assert "进度" in encode_notice(pending=4, total=1504)
 
 
 class TestToolSpecs:
@@ -679,7 +736,12 @@ class TestToolSpecs:
             ctx.close()
 
         assert set(specs) == {
-            "library_status", "search_papers", "download_papers", "ingest_papers", "ask_library"
+            "library_status",
+            "search_papers",
+            "download_papers",
+            "ingest_papers",
+            "ask_library",
+            "compare_papers",
         }
         for name, spec in specs.items():
             assert spec.parameters["type"] == "object", name
@@ -696,6 +758,92 @@ class TestToolSpecs:
                 props = spec.parameters.get("properties", {})
                 for field_name in spec.parameters.get("required", []):
                     assert field_name in props, f"{tool.name}.{field_name} 不在 properties 里"
+        finally:
+            ctx.close()
+
+
+class TestAskHyDE:
+    """ask_library 的 HyDE 开关：默认关闭；显式开启时把假设段落透传给检索器并留痕。"""
+
+    def _setup(self, tmp_path, monkeypatch):
+        from paper_evidence_qa.agent.tools import _ask
+
+        monkeypatch.setattr(
+            "paper_evidence_qa.retrieval.index_chunks",
+            lambda *a, **kw: SimpleNamespace(is_noop=True, embedded=0),
+        )
+        chunks = [SimpleNamespace(chunk_id="chk_a1", paper_id="ppr_a")]
+        ordered = [_hit("ppr_a", 1)]
+
+        class _Generator:
+            def answer(self, question, hits):
+                return SimpleNamespace(
+                    answer=SimpleNamespace(
+                        refused=False, summary="ok", claims=[], refusal_reason=None
+                    ),
+                    evidence=[],
+                    used_hits=list(hits),
+                    model="fake",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                )
+
+        ctx = context(tmp_path)
+        ctx._kb = _FakeKB(["ppr_a"], chunks)
+        ctx._identity = _FakeIdentity({"ppr_a": "Dense X Retrieval"})
+        retriever = _FakeRetriever(ordered)
+        ctx._retriever = retriever
+        ctx._embedder = SimpleNamespace(model_name="fake")
+        ctx._vector = SimpleNamespace()
+        ctx._chat = SimpleNamespace(close=lambda: None)
+        ctx._generator = _Generator()
+        return _ask, ctx, retriever
+
+    def test_schema_advertises_use_hyde(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import build_tools
+
+        ctx = context(tmp_path)
+        try:
+            specs = {tool.name: tool.to_spec() for tool in build_tools(ctx)}
+        finally:
+            ctx.close()
+
+        prop = specs["ask_library"].parameters["properties"]["use_hyde"]
+        assert prop["type"] == "boolean"
+
+    def test_default_does_not_enable_hyde(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.delenv("PAPER_QA_HYDE", raising=False)
+        ask, ctx, ordered = self._setup(tmp_path, monkeypatch)
+        try:
+            result = ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert ordered.hyde_calls == [False]
+        assert result.data["hyde"] is None
+        assert "HyDE" not in result.content
+
+    def test_enabled_forwards_hypothesis_and_reports_it(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.delenv("PAPER_QA_HYDE", raising=False)
+        ask, ctx, ordered = self._setup(tmp_path, monkeypatch)
+        try:
+            result = ask(ctx, question="主要研究什么", k=5, use_hyde=True)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert ordered.hyde_calls == [True]
+        assert result.data["hyde"] == "假设性的论文段落。"
+        assert "HyDE" in result.content
+
+    def test_non_boolean_use_hyde_rejected(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import ToolArgumentError
+
+        ask, ctx, _ = self._setup(tmp_path, monkeypatch)
+        try:
+            with pytest.raises(ToolArgumentError):
+                ask(ctx, question="主要研究什么", use_hyde="yes")
         finally:
             ctx.close()
 
@@ -745,8 +893,12 @@ class _FakeRetriever:
         self._hits = list(hits)
         self.calls = []
 
-    def retrieve(self, question, *, mode, k):
+    def retrieve(self, question, *, mode, k, use_hyde=False, on_hypothesis=None):
         self.calls.append((question, mode, k))
+        self.hyde_calls = getattr(self, "hyde_calls", [])
+        self.hyde_calls.append(use_hyde)
+        if use_hyde and on_hypothesis is not None:
+            on_hypothesis("假设性的论文段落。")
         return list(self._hits)
 
 
@@ -920,8 +1072,12 @@ class _FakeRetriever:
         self._hits = list(hits)
         self.calls = []
 
-    def retrieve(self, question, *, mode, k):
+    def retrieve(self, question, *, mode, k, use_hyde=False, on_hypothesis=None):
         self.calls.append((question, mode, k))
+        self.hyde_calls = getattr(self, "hyde_calls", [])
+        self.hyde_calls.append(use_hyde)
+        if use_hyde and on_hypothesis is not None:
+            on_hypothesis("假设性的论文段落。")
         return list(self._hits)
 
 
@@ -1098,3 +1254,724 @@ class TestSearchHeadReadsLikeAFunnel:
     def test_all_downloadable_says_so(self, monkeypatch, tmp_path) -> None:
         body = self._search(monkeypatch, tmp_path, [view(1), view(2)]).content
         assert "共 2 篇，全部可下载" in body
+
+    def test_search_asks_pipeline_to_verify_links(self, monkeypatch, tmp_path) -> None:
+        """列表直接贴给人看，"可下载"必须先探测过链接；否则会标可下却 404/403。"""
+        from paper_evidence_qa.agent import tools as tools_module
+
+        captured: dict = {}
+
+        def fake_discovery(*args, **kwargs):
+            captured.update(kwargs)
+            return run_with([view(1)])
+
+        monkeypatch.setattr(tools_module, "run_discovery", fake_discovery)
+        ctx = context(tmp_path)
+        try:
+            tools_module._search(ctx, query="x")
+        finally:
+            ctx.close()
+
+        assert captured.get("check_links") is True
+
+    def test_search_defaults_to_oa_only_and_larger_limit(self, monkeypatch, tmp_path) -> None:
+        """中文查询默认只取开放获取 + 多取候选。
+
+        上一轮实测：中文「神经网络」默认(limit=20, oa_only=False)只有 4 篇可下载，
+        其中 14 篇卡在"没有 OA 链接"。让上游一开始就只返回有开放链接的、并多取
+        候选，可下载从 4 → 18（oa_only=True + limit=40）。这是数据验证过的默认值。
+        """
+        from paper_evidence_qa.agent import tools as tools_module
+
+        captured: dict = {}
+
+        def fake_discovery(*args, **kwargs):
+            captured.update(kwargs)
+            return run_with([view(1)])
+
+        monkeypatch.setattr(tools_module, "run_discovery", fake_discovery)
+        ctx = context(tmp_path)
+        try:
+            tools_module._search(ctx, query="神经网络")
+        finally:
+            ctx.close()
+
+        assert captured.get("oa_only") is True, "默认应只取开放获取候选"
+        assert captured.get("limit") == 40, "默认候选数应放宽到 40"
+
+    def test_search_explicit_args_override_oa_defaults(self, monkeypatch, tmp_path) -> None:
+        """显式传值必须盖过默认值——用户要看全部/只要少量时不能被默认绑住。"""
+        from paper_evidence_qa.agent import tools as tools_module
+
+        captured: dict = {}
+
+        def fake_discovery(*args, **kwargs):
+            captured.update(kwargs)
+            return run_with([view(1)])
+
+        monkeypatch.setattr(tools_module, "run_discovery", fake_discovery)
+        ctx = context(tmp_path)
+        try:
+            tools_module._search(ctx, query="x", oa_only=False, limit=10)
+        finally:
+            ctx.close()
+
+        assert captured.get("oa_only") is False
+        assert captured.get("limit") == 10
+
+    def test_link_unreachable_is_reported_in_blocked_note(self, monkeypatch, tmp_path) -> None:
+        views = [
+            view(1, title="可下"),
+            view(2, title="死链", blocker=BlockerCode.LINK_UNREACHABLE),
+        ]
+
+        body = self._search(monkeypatch, tmp_path, views).content
+
+        assert "链接打不开 1" in body
+
+
+
+class _ScopedRetriever:
+    """记录是否收到 paper_scope 的检索替身（用于类别范围测试）。"""
+
+    kb_version = "kb_test"
+
+    def __init__(self, hits) -> None:
+        self._hits = list(hits)
+        self.calls: list[dict] = []
+
+    def retrieve(
+        self, question, *, mode, k, use_hyde=False, on_hypothesis=None, paper_scope=None
+    ):
+        self.calls.append({"question": question, "mode": mode, "k": k, "paper_scope": paper_scope})
+        return list(self._hits)
+
+
+class _ScopedGenerator:
+    def answer(self, question, hits):
+        return SimpleNamespace(
+            answer=SimpleNamespace(refused=False, summary="ok", claims=[], refusal_reason=None),
+            evidence=[],
+            used_hits=list(hits),
+            model="fake",
+            prompt_tokens=1,
+            completion_tokens=1,
+        )
+
+
+class TestAskCollectionScope:
+    """类别范围：界面选的类别/自定义词是请求级约束，模型不能用 collection 改掉。"""
+
+    def _setup(self, tmp_path, monkeypatch, hits=None):
+        import sqlite3
+
+        from paper_evidence_qa.storage.category_store import CategoryStore
+
+        db = tmp_path / "kb.sqlite3"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE kb_versions (kb_version TEXT, built_at TEXT);
+            INSERT INTO kb_versions VALUES ('kb_test', '2026-12-19T00:00:00+00:00');
+            CREATE TABLE papers (paper_id TEXT PRIMARY KEY);
+            INSERT INTO papers VALUES ('ppr_a'), ('ppr_b');
+            CREATE TABLE chunks (
+                kb_version TEXT, chunk_index INTEGER, chunk_id TEXT, paper_id TEXT, text TEXT
+            );
+            INSERT INTO chunks VALUES ('kb_test', 0, 'chk_a1', 'ppr_a', 'chunk size 与检索质量');
+            INSERT INTO chunks VALUES ('kb_test', 0, 'chk_b1', 'ppr_b', '具身智能 具身 机器人 具身智能');
+            CREATE TABLE paper_identities (paper_id TEXT PRIMARY KEY, title TEXT, year INTEGER);
+            INSERT INTO paper_identities VALUES ('ppr_a', 'Paper A', 2024);
+            INSERT INTO paper_identities VALUES ('ppr_b', 'Dense X Retrieval', 2023);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        store = CategoryStore(db)
+        try:
+            store.register_seed("类别A", ["aliasA"], position=1)
+            store.register_seed("类别B", position=2)
+            store.register_seed("空类别", position=3)
+            store.assign_papers(["ppr_a"], "类别A")
+            store.assign_papers(["ppr_b"], "类别B")
+        finally:
+            store.close()
+
+        monkeypatch.setattr(
+            "paper_evidence_qa.retrieval.index_chunks",
+            lambda *a, **kw: SimpleNamespace(is_noop=True, embedded=0),
+        )
+        ctx = context(tmp_path)
+        ctx._kb = _FakeKB(["ppr_a", "ppr_b"], [SimpleNamespace(chunk_id="chk_a1", paper_id="ppr_a")])
+        ctx._identity = _FakeIdentity({"ppr_a": "Paper A", "ppr_b": "Dense X Retrieval"})
+        retriever = _ScopedRetriever(hits if hits is not None else [_hit("ppr_a", 1)])
+        ctx._retriever = retriever
+        ctx._embedder = SimpleNamespace(model_name="fake")
+        ctx._vector = SimpleNamespace()
+        ctx._chat = SimpleNamespace(close=lambda: None)
+        ctx._generator = _ScopedGenerator()
+        return ctx, retriever
+
+    def test_ui_selected_category_limits_retrieval(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(category="类别A")
+            result = _ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert retriever.calls[0]["paper_scope"] == ("ppr_a",)
+        assert result.data["collection"] == {
+            "kind": "category", "label": "类别A", "papers": 1,
+        }
+        assert "类别A" in result.content
+
+    def test_alias_selected_category_resolves_to_label(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(category="aliasA")
+            result = _ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert result.data["collection"]["label"] == "类别A"
+        assert retriever.calls[0]["paper_scope"] == ("ppr_a",)
+
+    def test_tool_collection_argument_used_when_no_ui_scope(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch, hits=[_hit("ppr_b", 1)])
+        try:
+            result = _ask(ctx, question="主要研究什么", k=5, collection="类别B")
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert retriever.calls[0]["paper_scope"] == ("ppr_b",)
+        assert result.data["collection"]["label"] == "类别B"
+
+    def test_unknown_collection_lists_available(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            result = _ask(ctx, question="主要研究什么", collection="不存在的类别")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "没有类别" in result.content and "类别A" in result.content
+        assert retriever.calls == []
+
+    def test_ui_scope_cannot_be_overridden_by_tool_argument(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(category="类别A")
+            result = _ask(ctx, question="主要研究什么", collection="类别B")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "不能改成" in result.content
+        assert retriever.calls == []
+
+    def test_custom_keyword_becomes_temporary_scope(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch, hits=[_hit("ppr_b", 1)])
+        try:
+            ctx.set_scope(custom="具身智能")
+            result = _ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert retriever.calls[0]["paper_scope"] == ("ppr_b",)
+        assert result.data["collection"] == {
+            "kind": "custom", "label": "自定义「具身智能」", "papers": 1,
+        }
+        assert "自定义「具身智能」" in result.content
+
+    def test_custom_keyword_without_match_is_refused_not_fallback(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(custom="量子通信")
+            result = _ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert result.data["refused"] is True
+        assert result.data["reason"] == "empty_custom_scope"
+        assert retriever.calls == []
+
+    def test_empty_category_refused(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(category="空类别")
+            result = _ask(ctx, question="主要研究什么", k=5)
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert result.data["refused"] is True
+        assert result.data["reason"] == "empty_category"
+        assert retriever.calls == []
+
+    def test_paper_outside_scope_rejected(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _ask
+
+        ctx, retriever = self._setup(tmp_path, monkeypatch)
+        try:
+            ctx.set_scope(category="类别A")
+            result = _ask(ctx, question="主要研究什么", paper="Dense X")
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "不在当前检索范围" in result.content
+        assert retriever.calls == []
+
+    def test_schema_advertises_collection(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import build_tools
+
+        ctx = context(tmp_path)
+        try:
+            specs = {tool.name: tool.to_spec() for tool in build_tools(ctx)}
+        finally:
+            ctx.close()
+
+        prop = specs["ask_library"].parameters["properties"]["collection"]
+        assert prop["type"] == "string"
+
+
+# ---------------------------------------------------------------- compare_papers
+
+
+def _field_hit(paper_id: str, chunk_id: str, text: str, label: str, page: int):
+    return SimpleNamespace(
+        paper_id=paper_id,
+        chunk_id=chunk_id,
+        citation_label=label,
+        page_from=page,
+        page_to=page,
+        text=text,
+        score=0.9,
+        rank=1,
+        routes=(),
+        route_ranks=(),
+    )
+
+
+class _CompareRetriever:
+    """对任何问题都返回全库命中；_ask 自己会按论文过滤。"""
+
+    kb_version = "kb_test"
+
+    def __init__(self, hits) -> None:
+        self._hits = list(hits)
+        self.calls = []
+
+    def retrieve(self, question, *, mode, k, use_hyde=False, on_hypothesis=None, paper_scope=None):
+        self.calls.append((question, mode, k))
+        return list(self._hits)
+
+
+class _FieldGenerator:
+    """按 (论文, 字段) 返回脚本化的回答：正常断言 / 拒答 / 无引用断言。"""
+
+    def __init__(self, script) -> None:
+        self.script = dict(script)
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def answer(self, question, hits):
+        from paper_evidence_qa.ids import deterministic_id
+
+        self.calls.append((question, [hit.paper_id for hit in hits]))
+        hit = hits[0]
+        field = question[len("这篇论文的"): question.rindex("是什么？")]
+        action = self.script.get((hit.paper_id, field), "REFUSE")
+        if action == "REFUSE":
+            return SimpleNamespace(
+                answer=SimpleNamespace(
+                    refused=True, summary=None, claims=[], refusal_reason="原文没有提到这一点"
+                ),
+                evidence=(),
+                used_hits=tuple(hits),
+                model="fake",
+                prompt_tokens=1,
+                completion_tokens=1,
+            )
+        if action == "UNCITED":
+            claim = SimpleNamespace(text="凭空结论", evidence_ids=["evd_missing"])
+            return SimpleNamespace(
+                answer=SimpleNamespace(
+                    refused=False, summary="ok", claims=[claim], refusal_reason=None
+                ),
+                evidence=(),
+                used_hits=tuple(hits),
+                model="fake",
+                prompt_tokens=1,
+                completion_tokens=1,
+            )
+        if isinstance(action, list):
+            claims = []
+            evidence_by_id = {}
+            for text, index in action:
+                cited = hits[index - 1]
+                evidence = SimpleNamespace(
+                    evidence_id=deterministic_id("evd", cited.chunk_id),
+                    quote=cited.text,
+                )
+                evidence_by_id[evidence.evidence_id] = evidence
+                claims.append(SimpleNamespace(text=text, evidence_ids=[evidence.evidence_id]))
+            return SimpleNamespace(
+                answer=SimpleNamespace(
+                    refused=False, summary="ok", claims=claims, refusal_reason=None
+                ),
+                evidence=tuple(evidence_by_id.values()),
+                used_hits=tuple(hits),
+                model="fake",
+                prompt_tokens=1,
+                completion_tokens=1,
+            )
+        text, index = action
+        cited = hits[index - 1]
+        evidence = SimpleNamespace(
+            evidence_id=deterministic_id("evd", cited.chunk_id),
+            quote=cited.text,
+        )
+        claim = SimpleNamespace(text=text, evidence_ids=[evidence.evidence_id])
+        return SimpleNamespace(
+            answer=SimpleNamespace(
+                refused=False, summary="ok", claims=[claim], refusal_reason=None
+            ),
+            evidence=(evidence,),
+            used_hits=tuple(hits),
+            model="fake",
+            prompt_tokens=1,
+            completion_tokens=1,
+        )
+
+
+class TestComparePapers:
+    """多篇论文对比表：每格来自该篇自己的断言，答不出记 —，引用逐字可查。"""
+
+    TITLES = {
+        "ppr_a": "Lost in the Middle: How Language Models Use Long Contexts",
+        "ppr_b": "Dense X Retrieval: What Retrieval Granularity Should We Use?",
+    }
+
+    def _setup(self, tmp_path, monkeypatch, script, *, hits=None):
+        monkeypatch.setattr(
+            "paper_evidence_qa.retrieval.index_chunks",
+            lambda *a, **kw: SimpleNamespace(is_noop=True, embedded=0),
+        )
+        chunks = [
+            SimpleNamespace(chunk_id="chk_a01", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_a02", paper_id="ppr_a"),
+            SimpleNamespace(chunk_id="chk_b01", paper_id="ppr_b"),
+            SimpleNamespace(chunk_id="chk_b02", paper_id="ppr_b"),
+        ]
+        default_hits = [
+            _field_hit("ppr_a", "chk_a01", "U-shaped accuracy curve on long contexts.", "Ashish 等 (2024) p.3 块1", 3),
+            _field_hit("ppr_a", "chk_a02", "Evaluated on 500 internal documents.", "Ashish 等 (2024) p.5 块2", 5),
+            _field_hit("ppr_b", "chk_b01", "Proposition-level indexing beats passage.", "Chen 等 (2023) p.2 块1", 2),
+            _field_hit("ppr_b", "chk_b02", "Retrieval units should be small and self-contained.", "Chen 等 (2023) p.4 块2", 4),
+        ]
+        ctx = context(tmp_path)
+        ctx._kb = _FakeKB(["ppr_a", "ppr_b"], chunks)
+        ctx._identity = _FakeIdentity(dict(self.TITLES))
+        retriever = _CompareRetriever(hits if hits is not None else default_hits)
+        generator = _FieldGenerator(script)
+        ctx._retriever = retriever
+        ctx._embedder = SimpleNamespace(model_name="fake")
+        ctx._vector = SimpleNamespace()
+        ctx._chat = SimpleNamespace(close=lambda: None)
+        ctx._generator = generator
+        return ctx, retriever, generator, default_hits
+
+    def test_multi_paper_table_cells_and_global_citations(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _compare
+
+        script = {
+            ("ppr_a", "方法"): ("递归分割 + 固定长度对照", 1),
+            ("ppr_a", "数据集"): ("内部 500 篇论文", 2),
+            ("ppr_a", "主要结果"): "REFUSE",
+            ("ppr_b", "方法"): ("命题级索引优于段落级", 1),
+            ("ppr_b", "数据集"): "REFUSE",
+            ("ppr_b", "主要结果"): ("小块且自包含的检索单元更好", 1),
+        }
+        ctx, retriever, generator, hits = self._setup(tmp_path, monkeypatch, script)
+        try:
+            result = _compare(
+                ctx,
+                papers=["Lost in the Middle", "Dense X"],
+                fields=["方法", "数据集", "主要结果"],
+            )
+        finally:
+            ctx.close()
+
+        assert result.ok
+        # 每篇 × 每字段各问一次，且每次模型只看得到那一篇的块
+        assert len(generator.calls) == 6
+        assert generator.calls[0][0] == "这篇论文的方法是什么？"
+        assert all(pids and set(pids) == {"ppr_a"} for _, pids in generator.calls[:3])
+        assert all(set(pids) == {"ppr_b"} for _, pids in generator.calls[3:])
+        assert len(retriever.calls) == 6
+
+        body = result.content
+        table_lines = [line for line in body.splitlines() if line.startswith("|")]
+        assert table_lines[0] == "| 论文 | 方法 | 数据集 | 主要结果 |"
+        assert len(table_lines) == 4  # 表头 + 分隔行 + 2 篇
+        assert all(line.count("|") == 5 for line in table_lines)
+
+        cells = {(cell["paper_id"], cell["field"]): cell for cell in result.data["cells"]}
+        assert len(cells) == 6
+
+        a_method = cells[("ppr_a", "方法")]
+        assert a_method["text"] == "递归分割 + 固定长度对照[1]"
+        assert a_method["citations"] == [1]
+        assert a_method["claims"][0]["evidence_ids"]
+        assert a_method["reason"] is None
+
+        # 同一篇的两个字段引不同块 → 全局编号 [1] / [2]
+        assert cells[("ppr_a", "数据集")]["citations"] == [2]
+        # 另一篇的块接着编号，不重新从 1 开始
+        assert cells[("ppr_b", "方法")]["citations"] == [3]
+        # 同一块被同篇另一字段再次引用 → 复用 [3]，不再占新号
+        assert cells[("ppr_b", "主要结果")]["citations"] == [3]
+
+        # 缺字段的格子：—，有原因，且没有引用、没有任何别篇内容
+        for key in (("ppr_a", "主要结果"), ("ppr_b", "数据集")):
+            cell = cells[key]
+            assert cell["text"] == "—"
+            assert cell["citations"] == []
+            assert cell["claims"] == []
+            assert "原文没有提到" in cell["reason"]
+            assert cell["text"] != a_method["text"]
+
+        # 未答出的格子单列原因
+        unanswered = {(item["paper_id"], item["field"]): item for item in result.data["unanswered"]}
+        assert set(unanswered) == {("ppr_a", "主要结果"), ("ppr_b", "数据集")}
+        assert "未答出的格子" in body and "—" in body
+
+        # 引用清单：[n] 标签 + 逐字摘录；每个非 — 格子的编号都在清单里
+        citations = result.data["citations"]
+        assert [item["number"] for item in citations] == [1, 2, 3]
+        assert citations[0]["quote"] == hits[0].text
+        assert citations[0]["citation_label"] == "Ashish 等 (2024) p.3 块1"
+        assert citations[0]["page_from"] == 3
+        listed_numbers = {item["number"] for item in citations}
+        for cell in result.data["cells"]:
+            if cell["text"] != "—":
+                assert cell["citations"] and set(cell["citations"]) <= listed_numbers
+        for item in citations:
+            assert f"[{item['number']}] {item['citation_label']}「{item['quote']}」" in body
+
+        # 表格结构化投影与列一致
+        assert result.data["table"]["columns"] == ["论文", "方法", "数据集", "主要结果"]
+        assert len(result.data["table"]["rows"]) == 2
+        assert result.data["fields"] == ["方法", "数据集", "主要结果"]
+
+    def test_uncited_claim_is_dash_and_never_enters_table(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _compare
+
+        ctx, *_ = self._setup(
+            tmp_path,
+            monkeypatch,
+            {("ppr_a", "方法"): "UNCITED"},
+        )
+        try:
+            result = _compare(ctx, papers=["Lost in the Middle"], fields=["方法"])
+        finally:
+            ctx.close()
+
+        assert result.ok
+        cell = result.data["cells"][0]
+        assert cell["text"] == "—"
+        assert cell["citations"] == []
+        assert "引用" in cell["reason"]
+        assert "凭空结论" not in result.content
+        assert result.data["unanswered"][0]["field"] == "方法"
+        assert result.data["citations"] == []
+
+    def test_cell_is_exactly_one_claim(self, tmp_path, monkeypatch) -> None:
+        """一条字段问答经常返回 5~9 条断言；表格每格只取第一条带引用断言，否则会宽成一堵墙。"""
+        from paper_evidence_qa.agent.tools import _compare
+
+        ctx, *_ = self._setup(
+            tmp_path,
+            monkeypatch,
+            {
+                ("ppr_a", "方法"): [
+                    ("第一条核心结论", 1),
+                    ("第二条细节补充", 2),
+                    ("第三条补充", 1),
+                ]
+            },
+        )
+        try:
+            result = _compare(ctx, papers=["Lost in the Middle"], fields=["方法"])
+        finally:
+            ctx.close()
+
+        assert result.ok
+        cell = result.data["cells"][0]
+        assert cell["text"] == "第一条核心结论[1]"
+        assert "；" not in cell["text"]
+        assert cell["citations"] == [1]
+        assert len(cell["claims"]) == 1
+        assert cell["claims"][0]["evidence_ids"]
+        # 只为真正进表的那条断言分配引用号；没进表的断言不占号
+        assert [item["number"] for item in result.data["citations"]] == [1]
+        assert "第二条细节补充" not in result.content
+        assert "第三条补充" not in result.content
+
+    def test_default_fields_used_when_omitted(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import DEFAULT_COMPARE_FIELDS, _compare
+
+        ctx, _, generator, _ = self._setup(
+            tmp_path,
+            monkeypatch,
+            {("ppr_a", "方法"): ("x", 1)},
+        )
+        try:
+            result = _compare(ctx, papers=["Lost in the Middle"])
+        finally:
+            ctx.close()
+
+        assert result.ok
+        assert result.data["fields"] == list(DEFAULT_COMPARE_FIELDS) == ["方法", "数据集", "主要结果"]
+        assert len(generator.calls) == 3
+
+    def test_ambiguous_title_fails_and_asks_for_more_specific_fragment(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from paper_evidence_qa.agent.tools import _compare
+
+        ctx, retriever, generator, _ = self._setup(tmp_path, monkeypatch, {})
+        ctx._kb = _FakeKB(["ppr_a", "ppr_b"])
+        ctx._identity = _FakeIdentity(
+            {"ppr_a": "RAG for Education", "ppr_b": "RAG in Healthcare"}
+        )
+        try:
+            result = _compare(ctx, papers=["RAG"])
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "2 篇" in result.content and "更具体" in result.content
+        assert generator.calls == []
+        assert retriever.calls == []
+
+    def test_unknown_title_lists_library_titles(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import _compare
+
+        ctx, *_ = self._setup(tmp_path, monkeypatch, {})
+        try:
+            result = _compare(ctx, papers=["完全不存在"])
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "Dense X Retrieval" in result.content
+
+    def test_empty_library_fails_with_clear_message(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import _compare
+
+        ctx = context(tmp_path)
+        try:
+            result = _compare(ctx, papers=["Lost in the Middle"])
+        finally:
+            ctx.close()
+
+        assert not result.ok
+        assert "知识库是空的" in result.content
+
+    def test_duplicate_paper_is_rejected(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import ToolArgumentError, _compare
+
+        ctx, *_ = self._setup(tmp_path, monkeypatch, {})
+        try:
+            with pytest.raises(ToolArgumentError):
+                _compare(ctx, papers=["Lost in the Middle", "lost in the middle"])
+        finally:
+            ctx.close()
+
+    def test_argument_validation(self, tmp_path, monkeypatch) -> None:
+        from paper_evidence_qa.agent.tools import (
+            MAX_COMPARE_FIELDS,
+            MAX_COMPARE_PAPERS,
+            ToolArgumentError,
+            _compare,
+        )
+
+        ctx, *_ = self._setup(tmp_path, monkeypatch, {})
+        try:
+            for bad in (
+                {},
+                {"papers": "Lost in the Middle"},
+                {"papers": []},
+                {"papers": ["x"] * (MAX_COMPARE_PAPERS + 1)},
+                {"papers": ["Lost in the Middle"], "fields": []},
+                {"papers": ["Lost in the Middle"], "fields": [f"字段{i}" for i in range(MAX_COMPARE_FIELDS + 1)]},
+            ):
+                with pytest.raises(ToolArgumentError):
+                    _compare(ctx, **bad)
+        finally:
+            ctx.close()
+
+    def test_registered_readonly_schema_and_not_gated(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.chat_loop import GATED_TOOLS
+        from paper_evidence_qa.agent.tools import build_tools
+
+        ctx = context(tmp_path)
+        try:
+            specs = {tool.to_spec().name: tool.to_spec() for tool in build_tools(ctx)}
+        finally:
+            ctx.close()
+
+        spec = specs["compare_papers"]
+        assert "compare_papers" not in GATED_TOOLS
+        assert spec.parameters["required"] == ["papers"]
+        props = spec.parameters["properties"]
+        assert set(props) == {"papers", "fields", "k", "mode"}
+        assert props["papers"]["type"] == "array"
+        assert props["fields"]["type"] == "array"
+        # 模型只能给标题片段，schema 里没有 paper_id / 路径
+        assert "paper_id" not in props and "path" not in props
+
+    def test_registry_executes_tool_and_rejects_id_parameter(self, tmp_path) -> None:
+        from paper_evidence_qa.agent.tools import ToolRegistry, build_tools
+
+        ctx = context(tmp_path)
+        try:
+            registry = ToolRegistry(build_tools(ctx))
+            ok_call = registry.execute(
+                ToolCall("c1", "compare_papers", {"papers": ["Lost in the Middle"]})
+            )
+            bad_call = registry.execute(
+                ToolCall("c2", "compare_papers", {"paper_ids": ["ppr_a"]})
+            )
+        finally:
+            ctx.close()
+
+        # 空库时是业务失败（ok=False）而不是"没有这个工具"
+        assert not ok_call.ok
+        assert "知识库是空的" in ok_call.content
+        assert not bad_call.ok
+        assert "paper_ids" in bad_call.content and "papers" in bad_call.content

@@ -81,3 +81,60 @@ def test_empty_content_rejected_as_unsupported_type():
         fetcher.fetch(url)
 
     assert exc_info.value.code == ErrorCode.UNSUPPORTED_FILE_TYPE
+
+
+class _UaBlockClient:
+    """模拟"按 UA 拦爬虫"的站点：无 headers 的请求 403，带浏览器 UA 才给 PDF。"""
+
+    def __init__(self, *, allow_browser: bool) -> None:
+        self.allow_browser = allow_browser
+        self.requests: list[dict[str, str] | None] = []
+
+    def get(self, url: str, *, headers: dict[str, str] | None = None):
+        self.requests.append(headers)
+        if headers and self.allow_browser:
+            return binary_response(url, SAMPLE_PDF_BYTES, status_code=200)
+        return binary_response(url, b"<html>403</html>", status_code=403)
+
+
+def test_403_retries_once_with_browser_headers_and_succeeds():
+    """实测 OJS 站点按 UA 拦爬虫：403 后换浏览器请求头重试一次能拿到 PDF。"""
+    url = "https://ojs.example/article/download/1/2"
+    client = _UaBlockClient(allow_browser=True)
+    fetcher = Fetcher(client)
+
+    data, _digest = fetcher.fetch(url)
+
+    assert data == SAMPLE_PDF_BYTES
+    assert len(client.requests) == 2
+    assert client.requests[0] is None, "首次仍用工具自己的 UA，不主动伪装"
+    assert "Mozilla" in (client.requests[1] or {}).get("User-Agent", "")
+
+
+def test_403_twice_still_fails_with_download_failed():
+    """安全场景：换 UA 仍被拒 → 不无限重试，明确报 HTTP 403。"""
+    url = "https://ojs.example/article/download/1/2"
+    client = _UaBlockClient(allow_browser=False)
+    fetcher = Fetcher(client)
+
+    with pytest.raises(DownloadError) as exc_info:
+        fetcher.fetch(url)
+
+    assert exc_info.value.code == ErrorCode.DOWNLOAD_FAILED
+    assert "403" in exc_info.value.message
+    assert len(client.requests) == 2
+
+
+def test_404_does_not_retry_with_browser_headers():
+    """链接真失效（404）不该换 UA 重试——那是骗自己，重试也拿不到。"""
+    url = "https://x/gone.pdf"
+    client = FakeBinaryClient()
+    client.responses[url] = binary_response(url, b"not found", status_code=404)
+    fetcher = Fetcher(client)
+
+    with pytest.raises(DownloadError) as exc_info:
+        fetcher.fetch(url)
+
+    assert exc_info.value.code == ErrorCode.DOWNLOAD_FAILED
+    assert client.call_count == 1
+

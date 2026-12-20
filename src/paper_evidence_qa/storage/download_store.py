@@ -43,7 +43,9 @@ class DownloadStore:
     """下载记录存储入口。``db_path`` 指向 SQLite 文件（与 KBStore 同一个）。"""
 
     def __init__(self, db_path: Path | str) -> None:
-        self._conn = sqlite3.connect(str(db_path))
+        # 跨线程复用：FastAPI 线程池会让同一会话的上下文落在不同线程上，
+        # 默认 check_same_thread=True 会抛 ProgrammingError（sqlite3.threadsafety==3 可安全共享）。
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()

@@ -57,9 +57,17 @@ def test_missing_pdf_url_is_reported():
 
 
 def test_license_not_allowed_is_reported():
-    view = build_views([make_result(1, license=None)])[0]
+    # 用明确非开放的授权；空 license 在 OPEN 下已放行，不再是拒绝场景。
+    view = build_views([make_result(1, license="all-rights-reserved")])[0]
     assert view.blocker is BlockerCode.LICENSE_NOT_ALLOWED
     assert "许可证" in (view.blocker_detail or "")
+
+
+def test_missing_license_on_open_is_downloadable():
+    """缺许可证但 OA=open 应放行——这是实测占比最高的误杀来源。"""
+    view = build_views([make_result(1, license=None)])[0]
+    assert view.blocker is None
+    assert view.can_download is True
 
 
 def test_blocked_host_is_reported():
@@ -153,8 +161,8 @@ def test_missing_year_and_citations_stay_none():
 
 def test_summarize_blockers_sorted_by_count_then_vocabulary():
     results = [
-        make_result(1, license=None),
-        make_result(2, license=None),
+        make_result(1, license="all-rights-reserved"),
+        make_result(2, license="all-rights-reserved"),
         make_result(3, oa_status=OAStatus.UNKNOWN, oa_url=None),
     ]
     views = build_views(results)
@@ -164,7 +172,7 @@ def test_summarize_blockers_sorted_by_count_then_vocabulary():
 
 
 def test_render_table_shows_reason_label():
-    text = render_table(build_views([make_result(1, license=None)]))
+    text = render_table(build_views([make_result(1, license="all-rights-reserved")]))
     assert "[跳过]" in text
     assert "许可证不在允许清单" in text
     assert "Paper 1" in text

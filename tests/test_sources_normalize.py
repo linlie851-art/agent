@@ -296,3 +296,32 @@ def test_oa_evidence_always_explains_the_judgement() -> None:
     assert resolution.oa_status is OAStatus.UNKNOWN
     assert resolution.oa_evidence
     assert "fixture" in resolution.oa_evidence
+
+
+def test_oa_evidence_stays_within_short_text_for_long_chinese_url() -> None:
+    """中文期刊的百分号编码 PDF 链接可超 256 字符，证据字段不得因此校验失败。
+
+    2026-12-19 实测：一条中文期刊长链接把 ``oa_evidence`` 撑过 ``ShortText``
+    上限，整页 OpenAlex 结果被丢弃。完整链接应留在 ``oa_url``，证据只写主机名。
+    """
+    percent = "%E8%A7%A3%E9%87%8A" * 28  # 9 字符/个 × 28 = 252 字符（纯 ASCII）
+    long_url = f"https://example.cn/download/{percent}.pdf"
+    assert 256 < len(long_url) < 2048
+
+    resolution = resolve_oa_status(
+        is_open=True, oa_url=long_url, source="openalex"
+    )
+
+    assert resolution.oa_status is OAStatus.OPEN
+    assert resolution.oa_url == long_url, "完整链接必须保留在 oa_url 里"
+    assert len(resolution.oa_evidence) <= 256
+    assert "openalex" in resolution.oa_evidence
+    assert "example.cn" in resolution.oa_evidence
+
+
+def test_oa_evidence_unknown_with_long_url_is_also_bounded() -> None:
+    """``is_open=None`` 分支同样把链接写进证据，长链接也不能撑爆字段。"""
+    long_url = "https://example.cn/download/" + "%E8%A7%A3%E9%87%8A" * 28 + ".pdf"
+    resolution = resolve_oa_status(is_open=None, oa_url=long_url, source="openalex")
+    assert resolution.oa_status is OAStatus.UNKNOWN
+    assert len(resolution.oa_evidence) <= 256

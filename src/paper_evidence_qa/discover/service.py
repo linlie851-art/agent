@@ -24,7 +24,7 @@ from paper_evidence_qa.dedup import (
     resolve_identities,
     resolve_version_groups,
 )
-from paper_evidence_qa.discover.view import CandidateView, build_views
+from paper_evidence_qa.discover.view import BlockerCode, CandidateView, build_views
 from paper_evidence_qa.ids import random_id
 from paper_evidence_qa.schemas.task import PaperQARequest
 from paper_evidence_qa.sources.base import SourceCandidate
@@ -112,6 +112,9 @@ def run_discovery(
     http: Any = None,
     identity: Any = None,
     kb: Any = None,
+    check_links: bool = False,
+    probe_http: Any = None,
+    record_store: Any = None,
 ) -> DiscoveryRun:
     """跑一遍发现管线。``db`` 为空时不读库，所有候选都视为"不在库"。
 
@@ -120,6 +123,14 @@ def run_discovery(
 
     ``identity`` / ``kb`` 同理：调用方已经打开了存储（比如命令行后面还要写身份表），
     就传进来共用一条连接，本函数便不负责关闭它们。谁打开谁关闭。
+
+    ``check_links=True`` 时对"合规可下载"的候选再发一次轻量 GET（只读文件头），
+    把此刻打不开的链接改标 ``LINK_UNREACHABLE``——界面上的"可下载"才不会落空。
+    默认关：批量评估要可复现、离线单测不该触网，只有真正给人看的列表才值得多花这几秒。
+    ``probe_http`` 是预检用的 httpx 客户端（测试注入 MockTransport）。
+    ``record_store`` 是 M10 的 ``RetrievalStore``：给了就把本轮每源一条的检索
+    记录落库（检索式/来源/结果数/失败原因），供复现与评估。默认不给——看列表
+    不该产生副作用，要不要留痕由调用方决定。
     """
     from paper_evidence_qa.sources.http import HttpxHttpClient
     from paper_evidence_qa.sources.registry import SearchService, SourceRegistry
@@ -145,6 +156,10 @@ def run_discovery(
         )
         outcome = SearchService(registry).search(request, open_access_only=oa_only)
         warnings = tuple(w.message for w in outcome.warnings)
+
+        # M10：无论有没有候选都留痕——"这次为什么空"恰恰是最需要记录的时候。
+        if record_store is not None and outcome.retrieval_records:
+            record_store.save_many(outcome.retrieval_records)
 
         if not outcome.candidates:
             return DiscoveryRun(
@@ -176,6 +191,8 @@ def run_discovery(
             library_ids=library_ids,
             families=families,
         )
+        if check_links:
+            views = _check_links(views, client=probe_http)
 
         return DiscoveryRun(
             query=query,
@@ -197,6 +214,41 @@ def run_discovery(
             for store in (identity, kb):
                 if store is not None:
                     store.close()
+
+
+def _check_links(
+    views: Sequence[CandidateView], *, client: Any = None
+) -> list[CandidateView]:
+    """对"合规可下载"的候选做一次链接可达性预检，打不开的改标原因。
+
+    只改 ``blocker`` / ``blocker_detail``，不动编号与顺序——编号是下载句柄。
+    预检失败不是合规拒绝：论文仍是开放获取，只是这条链接此刻打不开，故用
+    运行时原因 ``LINK_UNREACHABLE`` 而不是 ComplianceCode。
+    """
+    from dataclasses import replace
+
+    from paper_evidence_qa.download.probe import probe_urls
+
+    targets = {
+        view.index: view.pdf_url
+        for view in views
+        if view.blocker is None and view.pdf_url
+    }
+    if not targets:
+        return list(views)
+
+    results = probe_urls(targets, user_agent=USER_AGENT, client=client)
+    checked: list[CandidateView] = []
+    for view in views:
+        result = results.get(view.index)
+        if result is not None and not result.ok:
+            view = replace(
+                view,
+                blocker=BlockerCode.LINK_UNREACHABLE,
+                blocker_detail=result.detail,
+            )
+        checked.append(view)
+    return checked
 
 
 @dataclass

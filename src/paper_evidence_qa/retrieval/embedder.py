@@ -34,6 +34,7 @@ import numpy as np
 
 DEFAULT_MODEL_DIRNAME = "bge-m3"
 MODEL_ENV_VAR = "PAPER_QA_EMBEDDING_DIR"
+DEVICE_ENV_VAR = "PAPER_QA_EMBED_DEVICE"
 MODEL_NAME = "bge-m3"
 DEFAULT_MAX_LENGTH = 8192
 """BGE-M3 支持 8192 token；分块文本远短于此，这个值只作截断上限。"""
@@ -95,6 +96,33 @@ def resolve_model_dir(explicit: str | Path | None = None) -> Path:
     )
 
 
+def resolve_device(requested: str, *, cuda_available: bool) -> str:
+    """把用户请求的 device 解析成实际 torch device 字符串。
+
+    - ``auto``：有 CUDA 用 ``cuda``，否则 ``cpu``（默认，装了 CUDA torch 自动加速）
+    - ``cpu``：始终 CPU（做 CPU/GPU 对照实验时显式指定）
+    - ``cuda``：显式要 GPU 但没有，明确报错——不静默降级，否则"以为在 GPU 上跑"
+      其实在 CPU 上慢慢跑，实验结论全错
+
+    纯函数、不 import torch，便于无 GPU 环境测试。
+    """
+    value = (requested or "auto").strip().lower()
+    if value == "auto":
+        return "cuda" if cuda_available else "cpu"
+    if value == "cpu":
+        return "cpu"
+    if value == "cuda":
+        if not cuda_available:
+            raise EmbeddingError(
+                "显式指定 device='cuda' 但当前 torch 不支持 CUDA（cpu 版或未装驱动）。"
+                "请安装 CUDA 版 torch，或改回 device='auto' / 'cpu'。"
+            )
+        return "cuda"
+    raise EmbeddingError(
+        f"未知 device {requested!r}，可选：auto / cpu / cuda"
+    )
+
+
 def l2_normalize(matrix: np.ndarray | list) -> np.ndarray:
     """按行做 L2 归一化；零向量保持为零（不除零，也不制造 NaN）。"""
     array = np.asarray(matrix, dtype=np.float32)
@@ -113,13 +141,16 @@ class BGEM3Embedder:
         model_dir: str | Path | None = None,
         *,
         model_name: str = MODEL_NAME,
-        device: str = "cpu",
+        device: str = "auto",
         max_length: int = DEFAULT_MAX_LENGTH,
     ) -> None:
         self.model_name = model_name
         self.dimension = 0
         self._model_dir_arg = model_dir
-        self._device_name = device
+        # 显式参数 > 环境变量 > 默认 auto。环境变量便于不改代码强制 CPU 做对照。
+        env_device = os.environ.get(DEVICE_ENV_VAR, "").strip()
+        self._device_requested = device if device != "auto" else (env_device or device)
+        self._device_name: str | None = None  # 解析后的实际 device，_ensure_loaded 时确定
         self._max_length = max_length
         self._loaded = False
         self._resolved_dir: Path | None = None
@@ -155,6 +186,10 @@ class BGEM3Embedder:
             ) from error
 
         model.eval()
+        # 解析 device：auto → 有 CUDA 用 cuda；显式 cpu/cuda 尊重用户；cuda 无 GPU 明确报错
+        self._device_name = resolve_device(
+            self._device_requested, cuda_available=torch.cuda.is_available()
+        )
         model.to(self._device_name)
         self._torch = torch
         self._tokenizer = tokenizer
@@ -206,6 +241,7 @@ class BGEM3Embedder:
 
 __all__ = [
     "DEFAULT_MODEL_DIRNAME",
+    "DEVICE_ENV_VAR",
     "MODEL_ENV_VAR",
     "MODEL_NAME",
     "BGEM3Embedder",
@@ -214,5 +250,6 @@ __all__ = [
     "default_model_dir",
     "l2_normalize",
     "project_root",
+    "resolve_device",
     "resolve_model_dir",
 ]

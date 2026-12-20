@@ -71,3 +71,18 @@ class TestEndToEndWithRealPdf:
         first = service.process(request)
         second = service.process(request)
         assert {c.chunk_id for c in first.chunks} == {c.chunk_id for c in second.chunks}
+
+
+class TestPypdfLogNoise:
+    """不规范的 PDF（重复 /Ascent 定义、startxref 格式）会被 pypdf 逐条 warning 刷屏。
+
+    解析器本身容错继续、不影响提取，但终端日志会淹没真正的信息。
+    锁定：pypdf 的 warning 被静音，error 仍要透出。
+    """
+
+    def test_pypdf_warnings_are_silenced(self) -> None:
+        import logging
+
+        child = logging.getLogger("pypdf.generic._data_structures")
+        assert child.isEnabledFor(logging.WARNING) is False
+        assert child.isEnabledFor(logging.ERROR) is True

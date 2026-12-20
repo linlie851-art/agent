@@ -242,7 +242,9 @@ class FakeBinaryClient:
     def __init__(self) -> None:
         self.responses: dict[str, BinaryResponse] = {}
         self.call_count = 0
+        self.requests: list[tuple[str, dict[str, str] | None]] = []
 
-    def get(self, url: str) -> BinaryResponse:
+    def get(self, url: str, *, headers: dict[str, str] | None = None) -> BinaryResponse:
         self.call_count += 1
+        self.requests.append((url, headers))
         return self.responses[url]

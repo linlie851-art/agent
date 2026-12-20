@@ -48,6 +48,9 @@ class BlockerCode(str, Enum):
     DOWNLOAD_FAILED = "download_failed"
     REJECTED_FILE_TYPE = "rejected_file_type"
     INGEST_FAILED = "ingest_failed"
+    LINK_UNREACHABLE = "link_unreachable"
+    """合规通过、但展示前探测到链接已打不开（404/403/非 PDF，见 download/probe.py）。
+    只在不启用链接预检的场合不会出现；它不是合规判定，不参与 decide()。"""
 
 
 #: 给人看的中文说明。``--json`` 只输出码，终端表格输出码 + 这句话。
@@ -62,6 +65,7 @@ BLOCKER_LABELS: dict[BlockerCode, str] = {
     BlockerCode.DOWNLOAD_FAILED: "下载失败",
     BlockerCode.REJECTED_FILE_TYPE: "不是 PDF",
     BlockerCode.INGEST_FAILED: "解析入库失败",
+    BlockerCode.LINK_UNREACHABLE: "链接打不开",
 }
 
 

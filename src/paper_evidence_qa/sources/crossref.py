@@ -24,7 +24,6 @@ from paper_evidence_qa.schemas import SourceName
 from paper_evidence_qa.sources.base import (
     ParsedPage,
     SourceAdapter,
-    SourceCandidate,
     SourceQuery,
     SourceRequest,
     build_candidate,
@@ -140,15 +139,9 @@ class CrossrefAdapter(SourceAdapter):
                 url=response.url,
             )
 
-        candidates: list[SourceCandidate] = []
-        warnings = []
-        for raw in items:
-            if not isinstance(raw, Mapping):
-                continue
-            candidate, extra, _reason = self._build_one(raw)
-            warnings.extend(extra)
-            if candidate is not None:
-                candidates.append(candidate)
+        candidates, warnings = self._collect_candidates(
+            [raw for raw in items if isinstance(raw, Mapping)], self._build_one
+        )
 
         return ParsedPage(
             candidates=candidates, raw_count=len(items), warnings=warnings

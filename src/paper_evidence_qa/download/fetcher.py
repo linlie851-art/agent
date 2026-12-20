@@ -17,6 +17,21 @@ MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50MB，单文件上限
 DOWNLOAD_TIMEOUT_SECONDS = 30.0  # 真实客户端（httpx）构造时的超时参数
 PDF_MAGIC = b"%PDF"  # PDF 文件头 4 字节；字节与字符串不可混比
 
+UA_BLOCK_STATUS_CODES = frozenset({403})
+"""被按 UA 拦下的状态码。实测部分 OJS 期刊站对非浏览器 UA 返回 403，
+换成浏览器 UA 就能拿到同一篇开放论文（2026-12-17 实测两个站点均如此）。"""
+
+BROWSER_RETRY_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/pdf,text/html;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+"""仅在 403 后重试一次用的浏览器请求头。默认请求仍带工具自己的 UA（可识别来源），
+不主动伪装；只有对方明确拒绝时才换——这不是绕过付费墙，对方本来就是开放获取。"""
+
 
 class Fetcher:
 
@@ -26,6 +41,9 @@ class Fetcher:
     def fetch(self, url: str) -> tuple[bytes, str]:
 
         response = self._http.get(url)
+        if response.status_code in UA_BLOCK_STATUS_CODES:
+            # 有些站点按 UA 拦爬虫：同一 URL 换浏览器请求头再要一次。
+            response = self._http.get(url, headers=BROWSER_RETRY_HEADERS)
 
         if response.status_code != 200:
             raise DownloadError(

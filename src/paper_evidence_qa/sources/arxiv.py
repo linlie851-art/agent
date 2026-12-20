@@ -27,7 +27,6 @@ from paper_evidence_qa.schemas import DocType, SourceName
 from paper_evidence_qa.sources.base import (
     ParsedPage,
     SourceAdapter,
-    SourceCandidate,
     SourceQuery,
     SourceRequest,
     build_candidate,
@@ -141,13 +140,7 @@ class ArxivAdapter(SourceAdapter):
             ) from exc
 
         entries = root.findall(f"{_ATOM}entry")
-        candidates: list[SourceCandidate] = []
-        warnings = []
-        for entry in entries:
-            candidate, extra, _reason = self._build_one(entry)
-            warnings.extend(extra)
-            if candidate is not None:
-                candidates.append(candidate)
+        candidates, warnings = self._collect_candidates(entries, self._build_one)
 
         return ParsedPage(
             candidates=candidates, raw_count=len(entries), warnings=warnings

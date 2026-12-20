@@ -115,7 +115,8 @@ def test_success_records_file_path(tmp_path: Path):
 
 def test_blocked_view_is_skipped_without_calling_downloader():
     """列表上已经判定下不了，就不能再发一次请求——那既浪费也是审计上的自相矛盾。"""
-    result = make_result(1, license=None)
+    # 用明确非开放的授权；空 license 在 OPEN 下已放行，不再是拒绝场景。
+    result = make_result(1, license="all-rights-reserved")
     report, downloader = run([result], [1], {})
 
     item = report.items[0]
@@ -300,7 +301,7 @@ def test_attach_ingest_fills_chunk_count_and_errors(tmp_path: Path):
 
 def test_summarize_reports_reason_breakdown():
     results = [make_result(i) for i in range(1, 4)]
-    results[1] = make_result(2, license=None)
+    results[1] = make_result(2, license="all-rights-reserved")
     report, _ = run(
         results,
         [1, 2, 3],

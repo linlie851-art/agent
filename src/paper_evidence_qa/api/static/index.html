@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PaperRAG</title>
+<style>
+  :root{
+    --bg:#ffffff; --side:#f7f8fa; --line:#e8eaef; --ink:#1f2430;
+    --muted:#8a91a0; --bubble:#1f2430; --bubble-ink:#f3f4f6;
+    --card:#f7f8fa; --brand:#2b5ce6; --ok:#0a7d43;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.7 -apple-system,"Segoe UI",Microsoft YaHei,sans-serif}
+  .app{display:flex;height:100vh}
+
+  /* 左侧会话栏 */
+  aside{width:260px;flex:none;background:var(--side);border-right:1px solid var(--line);
+    display:flex;flex-direction:column}
+  .newchat{margin:14px 12px 8px;padding:9px 12px;border:1px solid var(--line);
+    border-radius:9px;background:#fff;color:var(--ink);font-weight:600;cursor:pointer;
+    display:flex;align-items:center;gap:8px}
+  .newchat:hover{border-color:var(--brand);color:var(--brand)}
+  .sessions{flex:1;overflow:auto;padding:4px 10px}
+  .sess{padding:9px 10px;margin:2px 0;border-radius:8px;cursor:pointer;color:#4b5261;
+    font-size:13px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+  .sess:hover{background:#eef0f4}
+  .sess.active{background:#e7ecfb;color:var(--brand)}
+  .sess .ico{width:14px;height:14px;flex:none;border:1.5px solid currentColor;
+    border-radius:3px;opacity:.55}
+  .sess .t{overflow:hidden;text-overflow:ellipsis}
+  .side-foot{padding:10px 14px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+
+  /* 右侧主区 */
+  main{flex:1;display:flex;flex-direction:column;min-width:0}
+  header{height:54px;flex:none;border-bottom:1px solid var(--line);display:flex;
+    align-items:center;padding:0 22px;gap:10px}
+  header .title{font-weight:650;font-size:15px}
+  header .grow{flex:1}
+  header .i{width:30px;height:30px;border-radius:7px;display:grid;place-items:center;
+    color:var(--muted);cursor:pointer;font-size:15px}
+  header .i:hover{background:var(--side);color:var(--ink)}
+
+  /* 消息区 */
+  .stream{flex:1;overflow:auto;padding:26px 8% 40px}
+  .row{display:flex;gap:12px;margin:0 0 22px;align-items:flex-start}
+  .row.user{justify-content:flex-end}
+  .avatar{width:30px;height:30px;flex:none;border-radius:50%;display:grid;place-items:center;
+    font-size:12px;font-weight:700;color:#fff;background:#6b7280}
+  .row.user .avatar{background:#111827}
+  .bubble{max-width:78%;padding:11px 15px;border-radius:12px;white-space:pre-wrap;
+    word-break:break-word}
+  .row.user .bubble{background:var(--bubble);color:var(--bubble-ink);
+    border-bottom-right-radius:3px}
+  .row.ai .bubble{background:var(--card);border:1px solid var(--line);
+    border-bottom-left-radius:3px;width:78%}
+  .bubble .who{font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:600}
+  .bubble .body{white-space:pre-wrap}
+  /* 对比表等 Markdown 表格（只渲染表格，不解析任意 HTML） */
+  .bubble .body .mdtable{width:100%;border-collapse:collapse;margin:8px 0;font-size:12.5px;
+    white-space:normal;display:block;overflow-x:auto}
+  .bubble .body .mdtable th,.bubble .body .mdtable td{border:1px solid var(--line);
+    padding:6px 8px;text-align:left;vertical-align:top;line-height:1.55;min-width:96px}
+  .bubble .body .mdtable th{background:#fff;font-weight:600;white-space:nowrap}
+  .bubble .meta{margin-top:12px;font-size:11px;color:var(--muted);border-top:1px solid var(--line);
+    padding-top:8px;cursor:pointer}
+  /* 追问建议：只挂在最后一条回答下，点一下就作为下一句发出去 */
+  .bubble .follow{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;
+    white-space:normal;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .bubble .follow .fhead{font-size:11px;color:var(--muted);width:100%;margin-bottom:2px}
+  .bubble .follow .fchip{font-size:12px;line-height:1.45;padding:5px 11px;border-radius:999px;
+    border:1px solid #cfd8f5;background:#f5f8ff;color:var(--brand);cursor:pointer;text-align:left}
+  .bubble .follow .fchip:hover{background:#e7ecfb;border-color:var(--brand)}
+  .bubble .toolbox{display:none;margin-top:8px;font:11px/1.5 Consolas,Monospace;
+    color:#4b5261;background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px;
+    white-space:pre-wrap}
+  .bubble .toolbox.open{display:block}
+
+  /* 输入区 */
+  .composer{padding:14px 8% 20px;border-top:1px solid var(--line)}
+  .box{display:flex;align-items:flex-end;gap:10px;border:1px solid var(--line);
+    border-radius:14px;padding:8px 10px 8px 16px;background:#fff}
+  .box:focus-within{border-color:var(--brand)}
+  .box textarea{flex:1;resize:none;border:0;outline:0;font:inherit;line-height:1.6;
+    max-height:140px;min-height:26px}
+  .box button{border:0;background:var(--brand);color:#fff;width:34px;height:34px;
+    border-radius:9px;cursor:pointer;font-size:15px;flex:none}
+  .box button:disabled{opacity:.4;cursor:not-allowed}
+  .tip{text-align:center;color:var(--muted);font-size:11px;margin-top:8px}
+  .toast{position:fixed;right:20px;bottom:20px;background:#111827;color:#fff;
+    padding:9px 14px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .2s;
+    pointer-events:none}
+  .toast.show{opacity:1}
+
+  /* 检索范围：类别 chips + 自定义输入与判定面板 */
+  .scopebar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px}
+  .schip{font-size:12px;line-height:1.4;padding:4px 10px;border-radius:999px;
+    border:1px solid var(--line);background:#fff;color:#4b5261;cursor:pointer;white-space:nowrap}
+  .schip:hover{border-color:var(--brand);color:var(--brand)}
+  .schip.active{background:#e7ecfb;border-color:var(--brand);color:var(--brand);font-weight:600}
+  .schip .cnt{opacity:.65;margin-left:3px;font-weight:400}
+  .schip.custom{border-style:dashed}
+  .scopepanel{margin:-2px 0 10px;border:1px solid var(--line);border-radius:10px;
+    background:var(--card);padding:10px 12px;font-size:12px;color:var(--ink)}
+  .scopepanel .rowline{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .scopepanel input{font:inherit;font-size:12px;color:var(--ink)}
+  .scopepanel input[type=text]{border:1px solid var(--line);border-radius:7px;padding:5px 9px;
+    background:#fff;min-width:170px}
+  .scopepanel .btn{font-size:12px;padding:4px 10px;border-radius:7px;border:1px solid var(--line);
+    background:#fff;color:var(--ink);cursor:pointer}
+  .scopepanel .btn:hover{border-color:var(--brand);color:var(--brand)}
+  .scopepanel .btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+  .scopepanel .msg{margin:0 0 6px;color:#4b5261;line-height:1.6}
+  .scopepanel .msg.warn{color:#a15c00}
+  .scopepanel .hint{color:var(--muted);font-size:11px;margin:4px 0}
+  .scopepanel .picks{max-height:132px;overflow:auto;margin:6px 0;border:1px solid var(--line);
+    border-radius:7px;background:#fff;padding:4px 8px}
+  .scopepanel .picks label{display:flex;gap:6px;align-items:flex-start;padding:3px 0;
+    line-height:1.45;cursor:pointer}
+  .scopepanel .picks input{margin-top:3px}
+  .scopepanel .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
+
+  /* 检索到的论文卡片（预览 + 链接） */
+  .bubble .papers{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;white-space:normal}
+  .bubble .papers .phead{font-size:12px;color:var(--muted);font-weight:600;margin-bottom:4px}
+  .paper{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;margin:6px 0;
+    border:1px solid var(--line);border-radius:8px;background:#fff}
+  .paper .pno{flex:none;min-width:20px;height:20px;border-radius:50%;background:#e7ecfb;
+    color:var(--brand);font-size:11px;font-weight:700;display:grid;place-items:center;
+    margin-top:2px}
+  .paper .pinfo{flex:1;min-width:0}
+  .paper .ptitle{font-size:13px;font-weight:600;line-height:1.45;color:var(--ink);
+    word-break:break-word}
+  .paper .pmeta{font-size:11px;color:var(--muted);margin-top:2px;line-height:1.5}
+  .paper .pacts{flex:none;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .paper .pacts a,.paper .pacts button{font-size:11px;line-height:1.4;padding:3px 8px;
+    border-radius:6px;border:1px solid var(--line);background:#fff;color:var(--brand);
+    cursor:pointer;text-decoration:none;white-space:nowrap}
+  .paper .pacts a:hover,.paper .pacts button:hover{border-color:var(--brand);background:#f3f6ff}
+  .badge{display:inline-block;font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;
+    border:1px solid var(--line);color:var(--muted);margin-left:4px;vertical-align:1px}
+  .badge.lib{color:var(--ok);border-color:#bfe3cf}
+
+  /* 文献预览弹窗 */
+  .mask{position:fixed;inset:0;background:rgba(15,20,35,.45);display:none;
+    align-items:center;justify-content:center;z-index:50;padding:24px}
+  .mask.open{display:flex}
+  .modal{background:#fff;border-radius:12px;max-width:680px;width:100%;max-height:82vh;
+    overflow:auto;padding:20px 22px;box-shadow:0 14px 44px rgba(15,20,35,.25);
+    white-space:normal}
+  .modal h3{margin:0 26px 6px 0;font-size:16px;line-height:1.45}
+  .modal .mmeta{font-size:12px;color:var(--muted);line-height:1.7;white-space:pre-wrap}
+  .modal .mlinks{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+  .modal .mlinks a{font-size:12px;padding:5px 10px;border-radius:7px;border:1px solid var(--line);
+    color:var(--brand);text-decoration:none;background:#fff}
+  .modal .mlinks a:hover{border-color:var(--brand);background:#f3f6ff}
+  .modal .mabs{font-size:13px;line-height:1.75;white-space:pre-wrap;margin-top:6px;
+    border-top:1px solid var(--line);padding-top:10px;color:#333a48}
+  .modal .mabs-empty{color:var(--muted);font-size:12px}
+  .modal .mclose{float:right;border:0;background:none;font-size:18px;color:var(--muted);
+    cursor:pointer;line-height:1}
+  .modal .mclose:hover{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="newchat" id="newchat"><span>＋</span> New Chat</div>
+    <div class="sessions" id="sessions"></div>
+    <div class="side-foot">同一会话内可多轮指代 · 断网可用</div>
+  </aside>
+
+  <main>
+    <header>
+      <span class="title">PaperRAG</span>
+      <span class="grow"></span>
+      <span class="i" id="btn-status" title="可用工具">↥</span>
+      <span class="i" id="btn-reset" title="清空当前对话">⟳</span>
+      <span class="i" id="btn-health" title="健康检查">⚙</span>
+    </header>
+
+    <div class="stream" id="stream"></div>
+
+    <div class="composer">
+      <div class="scopebar" id="scopebar"></div>
+      <div class="scopepanel" id="scopepanel" style="display:none"></div>
+      <div class="box">
+        <textarea id="input" rows="1" placeholder="Ask a question about your papers..."></textarea>
+        <button id="send" title="发送">➤</button>
+      </div>
+      <div class="tip">发一句话，Agent 自己决定检索 / 下载 / 入库 / 带引用回答</div>
+    </div>
+  </main>
+</div>
+<div class="mask" id="mask"><div class="modal" id="modal"></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+  var BASE = "/api/v1/paper-qa-tasks";
+  var KEY = "paperrag_state_v2";
+  var $ = function(id){ return document.getElementById(id); };
+
+  // 会话状态：{active, sessions:{sid:{title, messages:[...]}}}
+  var state = load();
+  function load(){
+    try{
+      var s = JSON.parse(localStorage.getItem(KEY));
+      if(s && s.sessions) return s;
+    }catch(e){}
+    return {active:null, sessions:{}};
+  }
+  function save(){ localStorage.setItem(KEY, JSON.stringify(state)); }
+
+  function newId(){
+    return (crypto.randomUUID ? crypto.randomUUID() :
+      "c-" + Date.now() + "-" + Math.random().toString(36).slice(2,8));
+  }
+  function ensureActive(){
+    if(state.active && state.sessions[state.active]) return state.active;
+    var id = newId();
+    state.sessions[id] = {title:"新对话", messages:[]};
+    state.active = id; save();
+    return id;
+  }
+  function cur(){ return state.sessions[ensureActive()]; }
+
+  function esc(s){
+    return String(s).replace(/[&<>"]/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];
+    });
+  }
+  function toast(msg){
+    var t=$("toast"); t.textContent=msg; t.classList.add("show");
+    clearTimeout(t._t); t._t=setTimeout(function(){t.classList.remove("show");},2400);
+  }
+
+  function renderSessions(){
+    var box=$("sessions"); box.innerHTML="";
+    Object.keys(state.sessions).forEach(function(id){
+      var d=document.createElement("div");
+      d.className="sess"+(id===state.active?" active":"");
+      d.innerHTML='<span class="ico"></span><span class="t">'+esc(state.sessions[id].title)+'</span>';
+      d.onclick=function(){ state.active=id; save(); renderAll(); };
+      box.appendChild(d);
+    });
+  }
+
+  function renderStream(){
+    var s=$("stream"); s.innerHTML="";
+    var msgs=cur().messages;
+    if(!msgs.length){
+      var empty=document.createElement("div");
+      empty.style.cssText="text-align:center;color:var(--muted);margin-top:16%";
+      empty.innerHTML='<div style="font-size:26px;margin-bottom:8px">📚</div>'+
+        '<div style="font-size:18px;font-weight:600;color:var(--ink)">PaperRAG</div>'+
+        '<div style="font-size:12px;margin-top:4px">问一个问题，开始对话</div>';
+      s.appendChild(empty);
+      return;
+    }
+    msgs.forEach(function(m, idx){ s.appendChild(makeRow(m, idx===msgs.length-1)); });
+    s.scrollTop=s.scrollHeight;
+  }
+
+  // 文献预览 + 链接：每篇检索结果一张卡片，点「预览」看摘要，链接新窗口打开。
+  function safeUrl(u){
+    return (typeof u==="string" && /^https?:\/\//i.test(u)) ? u : "";
+  }
+  function paperMeta(p){
+    var bits=[];
+    if(p.first_author){
+      bits.push(p.author_count>1 ? p.first_author+" 等 "+p.author_count+" 人" : p.first_author);
+    }
+    if(p.year) bits.push(String(p.year));
+    if(p.venue) bits.push(p.venue);
+    if(typeof p.citation_count==="number") bits.push("引用 "+p.citation_count);
+    return bits.join(" · ");
+  }
+  function linkEl(link){
+    var url=safeUrl(link && link.url);
+    if(!url) return null;
+    var a=document.createElement("a");
+    a.href=url; a.target="_blank"; a.rel="noopener noreferrer";
+    a.textContent=(link.label||"链接"); a.title=url;
+    return a;
+  }
+  function makePapers(papers){
+    var box=document.createElement("div"); box.className="papers";
+    var head=document.createElement("div"); head.className="phead";
+    head.textContent="检索到的论文 · "+papers.length+" 篇（点「预览」看摘要，链接可直接打开）";
+    box.appendChild(head);
+    papers.forEach(function(p){
+      var row=document.createElement("div"); row.className="paper";
+      var no=document.createElement("span"); no.className="pno"; no.textContent=String(p.index);
+      var info=document.createElement("div"); info.className="pinfo";
+      var t=document.createElement("div"); t.className="ptitle"; t.textContent=p.title||"（无标题）";
+      if(p.in_library){
+        var b=document.createElement("span"); b.className="badge lib"; b.textContent="已在库"; t.appendChild(b);
+      }else if(p.can_download===false){
+        var b2=document.createElement("span"); b2.className="badge"; b2.textContent="不可下载"; t.appendChild(b2);
+      }
+      var meta=document.createElement("div"); meta.className="pmeta"; meta.textContent=paperMeta(p);
+      info.appendChild(t);
+      if(meta.textContent) info.appendChild(meta);
+      var acts=document.createElement("div"); acts.className="pacts";
+      var pv=document.createElement("button"); pv.type="button"; pv.textContent="预览";
+      pv.title="查看摘要与文献信息";
+      pv.onclick=function(){ openPreview(p); };
+      acts.appendChild(pv);
+      (p.links||[]).forEach(function(link){
+        var a=linkEl(link); if(a) acts.appendChild(a);
+      });
+      row.appendChild(no); row.appendChild(info); row.appendChild(acts);
+      box.appendChild(row);
+    });
+    return box;
+  }
+  function openPreview(p){
+    var modal=$("modal"); modal.innerHTML="";
+    var close=document.createElement("button"); close.className="mclose"; close.type="button";
+    close.textContent="✕"; close.title="关闭（Esc）"; close.onclick=closePreview;
+    modal.appendChild(close);
+    var h=document.createElement("h3");
+    h.textContent="["+p.index+"] "+(p.title||"（无标题）");
+    modal.appendChild(h);
+    var lines=[];
+    var base=paperMeta(p); if(base) lines.push(base);
+    if(p.doi) lines.push("DOI: "+p.doi);
+    lines.push(p.in_library ? "状态：已在本地库" : (p.can_download===false ? "状态：不可下载" : "状态：可下载"));
+    var meta=document.createElement("div"); meta.className="mmeta"; meta.textContent=lines.join("\n");
+    modal.appendChild(meta);
+    var links=document.createElement("div"); links.className="mlinks";
+    var count=0;
+    (p.links||[]).forEach(function(link){
+      var a=linkEl(link); if(a){ links.appendChild(a); count++; }
+    });
+    if(!count){
+      var none=document.createElement("span"); none.className="mmeta";
+      none.textContent="这篇没有可用的公开链接"; links.appendChild(none);
+    }
+    modal.appendChild(links);
+    var abs=document.createElement("div"); abs.className="mabs";
+    if(p.abstract){ abs.textContent=p.abstract; }
+    else { abs.className+=" mabs-empty"; abs.textContent="这篇没有返回摘要，可点上方链接去原文页查看。"; }
+    modal.appendChild(abs);
+    $("mask").classList.add("open");
+  }
+  function closePreview(){ $("mask").classList.remove("open"); }
+
+  // 检索范围：类别 chips 来自后端 /categories（不写死）；自定义词先由后端判定
+  // （已有类别 / 匹配到论文 / 无命中），再决定直接用、仅本次检索、或存为新类别。
+  var categories=[];
+  var scopeState={kind:"all", label:null, text:null};
+
+  function renderScope(){
+    var bar=$("scopebar"); bar.innerHTML="";
+    var all=document.createElement("button"); all.type="button";
+    all.className="schip"+(scopeState.kind==="all"?" active":"");
+    all.textContent="全部";
+    all.title="不限制类别，检索整个知识库";
+    all.onclick=function(){ scopeState={kind:"all",label:null,text:null}; renderScope(); };
+    bar.appendChild(all);
+    categories.forEach(function(c){
+      var b=document.createElement("button"); b.type="button";
+      b.className="schip"+(scopeState.kind==="category"&&scopeState.label===c.label?" active":"");
+      b.appendChild(document.createTextNode(c.label));
+      var n=document.createElement("span"); n.className="cnt"; n.textContent=String(c.paper_count);
+      b.appendChild(n);
+      b.title="只在「"+c.label+"」的 "+c.paper_count+" 篇论文里检索";
+      b.onclick=function(){
+        scopeState={kind:"category",label:c.label,text:null};
+        closeScopePanel(); renderScope();
+      };
+      bar.appendChild(b);
+    });
+    if(scopeState.kind==="custom"){
+      var cb=document.createElement("button"); cb.type="button"; cb.className="schip active custom";
+      cb.textContent="自定义："+scopeState.text;
+      cb.title="仅本次按该词匹配的论文检索（不保存为类别）";
+      cb.onclick=function(){ openCustomForm(scopeState.text); };
+      bar.appendChild(cb);
+    }
+    var add=document.createElement("button"); add.type="button"; add.className="schip custom";
+    add.textContent="＋ 自定义…";
+    add.onclick=function(){ openCustomForm(""); };
+    bar.appendChild(add);
+  }
+
+  function loadCategories(){
+    fetch(BASE+"/categories").then(function(r){ return r.ok?r.json():null; }).then(function(b){
+      if(!b) return;
+      categories=b.categories||[];
+      if(scopeState.kind==="category"){
+        var exists=categories.some(function(c){ return c.label===scopeState.label; });
+        if(!exists) scopeState={kind:"all",label:null,text:null};
+      }
+      renderScope();
+    }).catch(function(){});
+  }
+
+  function closeScopePanel(){
+    var p=$("scopepanel"); p.style.display="none"; p.innerHTML="";
+  }
+
+  function panelButton(text, cls, onClick){
+    var b=document.createElement("button"); b.type="button"; b.className="btn"+(cls?" "+cls:"");
+    b.textContent=text; b.onclick=onClick; return b;
+  }
+
+  function openCustomForm(prefill){
+    var p=$("scopepanel"); p.innerHTML=""; p.style.display="block";
+    var msg=document.createElement("div"); msg.className="msg";
+    msg.textContent="输入类别词（如 RAG、具身智能、chunking）。会先匹配已有类别，再看库里有没有相关文献。";
+    p.appendChild(msg);
+    var line=document.createElement("div"); line.className="rowline";
+    var input=document.createElement("input"); input.type="text"; input.id="scopeinput";
+    input.maxLength=40; input.placeholder="输入类别词"; input.value=prefill||"";
+    input.addEventListener("keydown",function(e){ if(e.key==="Enter"){ e.preventDefault(); submitCustom(); } });
+    var go=panelButton("判定", "primary", submitCustom);
+    var cancel=panelButton("取消", "", closeScopePanel);
+    line.appendChild(input); line.appendChild(go); line.appendChild(cancel);
+    p.appendChild(line);
+    var err=document.createElement("div"); err.className="msg warn"; err.id="scopeerr";
+    err.style.marginTop="6px"; err.style.display="none"; p.appendChild(err);
+    input.focus();
+  }
+
+  function panelError(text){
+    var err=$("scopeerr");
+    if(!err){ toast(text); return; }
+    err.textContent=text; err.style.display="block";
+  }
+
+  function submitCustom(){
+    var input=$("scopeinput"); var text=((input&&input.value)||"").trim();
+    if(!text){ toast("先输入一个类别词"); return; }
+    fetch(BASE+"/categories/resolve",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text:text})
+    }).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); })
+      .then(function(res){ showResolve(res); })
+      .catch(function(err){ panelError("解析失败："+err.message); });
+  }
+
+  function showResolve(res){
+    var p=$("scopepanel"); p.innerHTML="";
+    if(res.kind==="category" && res.category){
+      var msg=document.createElement("div"); msg.className="msg";
+      msg.textContent="命中已有类别「"+res.category.label+"」（"+res.category.paper_count+" 篇），直接用已有类别，不新建。";
+      p.appendChild(msg);
+      var acts=document.createElement("div"); acts.className="acts";
+      acts.appendChild(panelButton("使用「"+res.category.label+"」","primary",function(){
+        scopeState={kind:"category",label:res.category.label,text:null};
+        closeScopePanel(); renderScope();
+        toast("已选类别："+res.category.label);
+      }));
+      acts.appendChild(panelButton("取消","",closeScopePanel));
+      p.appendChild(acts);
+      return;
+    }
+    if(res.kind==="keyword"){
+      var m=document.createElement("div"); m.className="msg";
+      m.textContent=res.message+"。可仅本次按这些论文检索，或把它们存为新类别。";
+      p.appendChild(m);
+      var picks=document.createElement("div"); picks.className="picks";
+      (res.matched_papers||[]).forEach(function(paper){
+        var lab=document.createElement("label");
+        var cb=document.createElement("input"); cb.type="checkbox"; cb.checked=true;
+        cb.setAttribute("data-paper-id",paper.paper_id);
+        var span=document.createElement("span");
+        span.textContent=(paper.title||paper.paper_id)+(paper.year?" ("+paper.year+")":"");
+        lab.appendChild(cb); lab.appendChild(span); picks.appendChild(lab);
+      });
+      p.appendChild(picks);
+      if(res.matched_count>(res.matched_papers||[]).length){
+        var more=document.createElement("div"); more.className="hint";
+        more.textContent="只列出前 "+(res.matched_papers||[]).length+" 篇；临时检索范围仍包含全部 "+res.matched_count+" 篇。";
+        p.appendChild(more);
+      }
+      var nameline=document.createElement("div"); nameline.className="rowline";
+      var nameLab=document.createElement("span"); nameLab.textContent="新类别名：";
+      var nameInput=document.createElement("input"); nameInput.type="text"; nameInput.id="newcatname";
+      nameInput.maxLength=20; nameInput.value=res.text;
+      nameline.appendChild(nameLab); nameline.appendChild(nameInput);
+      p.appendChild(nameline);
+      var hint=document.createElement("div"); hint.className="hint";
+      hint.textContent="新建类别会全局可见，并把勾选的论文归入它（从原类别移出，一篇论文只归一类）。";
+      p.appendChild(hint);
+      var acts2=document.createElement("div"); acts2.className="acts";
+      acts2.appendChild(panelButton("仅本次检索这 "+res.matched_count+" 篇","",function(){
+        scopeState={kind:"custom",label:null,text:res.text};
+        closeScopePanel(); renderScope();
+        toast("本次按自定义范围检索："+res.text);
+      }));
+      acts2.appendChild(panelButton("用勾选的论文新建类别","primary",function(){
+        createCategoryFromPanel();
+      }));
+      acts2.appendChild(panelButton("取消","",closeScopePanel));
+      p.appendChild(acts2);
+      var err=document.createElement("div"); err.className="msg warn"; err.id="scopeerr";
+      err.style.marginTop="6px"; err.style.display="none"; p.appendChild(err);
+      return;
+    }
+    var warn=document.createElement("div"); warn.className="msg warn";
+    warn.textContent=(res.message||"库里没有匹配的文献。")+" 不创建空类别，也不会自动退回全库。";
+    p.appendChild(warn);
+    var acts3=document.createElement("div"); acts3.className="acts";
+    acts3.appendChild(panelButton("改个词","primary",function(){ openCustomForm(res.text||""); }));
+    acts3.appendChild(panelButton("取消","",closeScopePanel));
+    p.appendChild(acts3);
+  }
+
+  function createCategoryFromPanel(){
+    var nameInput=$("newcatname");
+    var label=((nameInput&&nameInput.value)||"").trim();
+    var checked=$("scopepanel").querySelectorAll("input[data-paper-id]:checked");
+    var ids=[];
+    for(var i=0;i<checked.length;i++){ ids.push(checked[i].getAttribute("data-paper-id")); }
+    if(!label){ toast("先填新类别名"); return; }
+    if(label.length>20){ panelError("类别名最多 20 个字，收到 "+label.length+" 个"); return; }
+    if(!ids.length){ panelError("至少勾选 1 篇论文；空类别不创建"); return; }
+    fetch(BASE+"/categories",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({label:label, paper_ids:ids})
+    }).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); })
+      .then(function(res){
+        if(!res.ok){ panelError(res.message||"新建失败"); return; }
+        toast(res.message||"已新建类别");
+        scopeState={kind:"category",label:res.category.label,text:null};
+        closeScopePanel();
+        loadCategories();
+      })
+      .catch(function(err){ panelError("新建失败："+err.message); });
+  }
+
+  // Markdown 表格 → <table>（只认连续的 |...| 行 + 分隔行；单元格用 textContent，不解析 HTML）
+  function splitRow(line){
+    var s=line.trim().replace(/^\|/,"").replace(/\|$/,"");
+    return s.split("|").map(function(c){ return c.trim(); });
+  }
+  function renderBody(el, text){
+    var lines=String(text||"").split("\n");
+    var buf=[];
+    function flush(){
+      if(!buf.length){ return; }
+      var d=document.createElement("div"); d.className="txt";
+      d.textContent=buf.join("\n"); el.appendChild(d); buf=[];
+    }
+    var i=0;
+    while(i<lines.length){
+      var isRow=/^\s*\|.*\|\s*$/.test(lines[i]);
+      var isSep=i+1<lines.length && /^\s*\|[\s:\-|]+\|\s*$/.test(lines[i+1]);
+      if(isRow && isSep){
+        flush();
+        var table=document.createElement("table"); table.className="mdtable";
+        var thead=document.createElement("thead"), headRow=document.createElement("tr");
+        splitRow(lines[i]).forEach(function(cell){
+          var th=document.createElement("th"); th.textContent=cell; headRow.appendChild(th);
+        });
+        thead.appendChild(headRow); table.appendChild(thead);
+        var tbody=document.createElement("tbody");
+        i+=2;
+        while(i<lines.length && /^\s*\|.*\|\s*$/.test(lines[i])){
+          var tr=document.createElement("tr");
+          splitRow(lines[i]).forEach(function(cell){
+            var td=document.createElement("td"); td.textContent=cell; tr.appendChild(td);
+          });
+          tbody.appendChild(tr); i++;
+        }
+        table.appendChild(tbody); el.appendChild(table);
+      }else{
+        buf.push(lines[i]); i++;
+      }
+    }
+    flush();
+  }
+
+  // 追问建议：一轮结束后由后端单独生成（不拖慢主回答），只挂在最后一条回答下。
+  // 点击 chip 即把这句话原样发出去，用户不用自己敲。
+  function makeFollowUps(items){
+    var box=document.createElement("div"); box.className="follow";
+    var head=document.createElement("div"); head.className="fhead"; head.textContent="接着可以问：";
+    box.appendChild(head);
+    items.forEach(function(q){
+      var b=document.createElement("button"); b.type="button"; b.className="fchip";
+      b.textContent=q; b.title="点击直接发送这句追问";
+      b.onclick=function(){ send(q); };
+      box.appendChild(b);
+    });
+    return box;
+  }
+  function requestFollowUps(sid, reply){
+    fetch(BASE+"/chat/followups",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({session_id:sid})
+    }).then(function(r){ return r.ok?r.json():null; }).then(function(b){
+      if(!b || !b.ok || !b.suggestions || !b.suggestions.length) return;
+      var sess=state.sessions[sid], msgs=sess && sess.messages;
+      if(!msgs) return;
+      // 用户可能已经发了下一句或切走了会话：只有这条回答仍是最后一条时才挂上
+      if(msgs[msgs.length-1]!==reply || reply.thinking) return;
+      reply.suggestions=b.suggestions; save(); renderStream();
+    }).catch(function(){});
+  }
+
+  function makeRow(m, isLast){
+    var row=document.createElement("div");
+    row.className="row "+(m.role==="user"?"user":"ai");
+    var av=document.createElement("div"); av.className="avatar";
+    av.textContent=m.role==="user"?"我":"AI";
+    var bub=document.createElement("div"); bub.className="bubble";
+    if(m.role==="user"){
+      bub.textContent=m.content;
+    }else{
+      var who=document.createElement("div"); who.className="who"; who.textContent="综合回答";
+      var body=document.createElement("div"); body.className="body"; renderBody(body, m.content);
+      bub.appendChild(who); bub.appendChild(body);
+      if(isLast && m.suggestions && m.suggestions.length){
+        bub.appendChild(makeFollowUps(m.suggestions));
+      }
+      if(m.papers && m.papers.length){
+        bub.appendChild(makePapers(m.papers));
+      }
+      if(m.steps && m.steps.length){
+        var meta=document.createElement("div"); meta.className="meta";
+        var n=m.steps.reduce(function(a,s){return a+(s.tools?s.tools.length:0);},0);
+        var prefix="▸ 用了 "+n+" 次工具"+(m.stop_note?" · "+m.stop_note:"");
+        meta.textContent=prefix;
+        var tb=document.createElement("div"); tb.className="toolbox";
+        tb.textContent=m.steps.map(function(s){
+          return "["+s.number+"] "+(s.tools||[]).map(function(t){
+            return (t.ok?"✓ ":"✗ ")+t.name+" → "+String(t.content).slice(0,60);
+          }).join("\n    ");
+        }).join("\n");
+        meta.onclick=function(){ var open=tb.classList.toggle("open");
+          meta.textContent=(open?"▾":"▸")+" 用了 "+n+" 次工具"+(m.stop_note?" · "+m.stop_note:""); };
+        bub.appendChild(meta); bub.appendChild(tb);
+      }
+    }
+    row.appendChild(av); row.appendChild(bub);
+    return row;
+  }
+
+  function renderAll(){ renderSessions(); renderStream(); }
+
+  var progressTimer=null;
+  function send(preset){
+    var input=$("input");
+    // 点追问 chip 时把句子填进输入框再走同一条发送路径，行为和手打完全一致
+    if(typeof preset==="string" && preset.trim()){ input.value=preset.trim(); }
+    var text=input.value.trim();
+    if(!text){ toast("先输入问题"); return; }
+    var sid=ensureActive();
+    var session=state.sessions[sid];
+    if(session.messages.length===0){
+      session.title=text.length>18?text.slice(0,18)+"…":text;
+    }
+    session.messages.push({role:"user",content:text});
+    input.value=""; autoGrow();
+    session.messages.push({role:"assistant",content:"正在分析问题…",thinking:true});
+    save(); renderAll();
+    $("send").disabled=true;
+
+    // 进度提示：优先轮询后端真实阶段（检索/下载/入库/编码），拿不到时用时间兜底。
+    // 只更新那条 thinking 气泡的文案，不动请求逻辑；完成后由 finally 清除定时器。
+    var t0=Date.now();
+    if(progressTimer) clearInterval(progressTimer);
+    var pollOnce=function(){
+      return fetch(BASE+"/chat/progress?session_id="+encodeURIComponent(sid))
+        .then(function(r){ return r.ok?r.json():null; })
+        .then(function(p){
+          if(!p) return false;
+          var msgs=state.sessions[sid].messages, reply=msgs[msgs.length-1];
+          if(!reply || !reply.thinking) return true;
+          var hint="";
+          // 真实事件优先：取最后一条 notify 消息作为主文案
+          if(p.events && p.events.length){
+            hint=p.events[p.events.length-1].replace(/^\[[^\]]+\]\s*/,"");
+            if(p.detail) hint+=" · "+p.detail;
+          }
+          // 兜底：进度端点还没数据（chat 刚起步）时，按等待时间猜阶段
+          if(!hint){
+            var el=Date.now()-t0;
+            hint = el<5000 ? "正在分析问题…"
+                 : el<20000 ? "正在联网检索论文…（通常 10-30 秒）"
+                 : "正在检索本地知识库 / 全库编码中…（首次可能需 5-15 分钟，请勿关闭页面）";
+          }
+          if(reply.content!==hint){ reply.content=hint; renderStream(); }
+          return true;
+        }).catch(function(){ return false; });
+    };
+    pollOnce();
+    progressTimer=setInterval(pollOnce,1000);
+
+    var payload={message:text, session_id:sid};
+    if(scopeState.kind==="category"){ payload.collection=scopeState.label; }
+    else if(scopeState.kind==="custom"){ payload.custom_scope=scopeState.text; }
+
+    fetch(BASE+"/chat",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)
+    }).then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); })
+      .then(function(body){
+        var msgs=state.sessions[sid].messages;
+        var reply=msgs[msgs.length-1];
+        if(body.ok){
+          reply.content=body.reply||"（空回答）";
+          reply.steps=body.steps||[]; reply.stop_note=body.stop_note||"";
+          reply.papers=body.papers||[];
+        }else{
+          reply.content="请求失败："+(body.reply||"未知错误");
+          reply.papers=[];
+        }
+        delete reply.thinking;
+        save(); renderStream();
+        if(body.ok){ requestFollowUps(sid, reply); }
+      }).catch(function(err){
+        var msgs=state.sessions[sid].messages, reply=msgs[msgs.length-1];
+        reply.content="无法连接服务："+err.message+"（确认 uvicorn 已启动）";
+        delete reply.thinking; save(); renderStream();
+        toast("连接失败");
+      }).finally(function(){
+        if(progressTimer){ clearInterval(progressTimer); progressTimer=null; }
+        $("send").disabled=false; $("input").focus();
+      });
+  }
+
+  function autoGrow(){
+    var t=$("input"); t.style.height="auto";
+    t.style.height=Math.min(t.scrollHeight,140)+"px";
+  }
+
+  $("send").onclick=send;
+  $("mask").onclick=function(e){ if(e.target===$("mask")) closePreview(); };
+  document.addEventListener("keydown",function(e){ if(e.key==="Escape") closePreview(); });
+  $("input").addEventListener("keydown",function(e){
+    if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); send(); }
+  });
+  $("input").addEventListener("input",autoGrow);
+
+  $("newchat").onclick=function(){
+    var id=newId(); state.sessions[id]={title:"新对话",messages:[]};
+    state.active=id; save(); renderAll(); $("input").focus();
+  };
+  $("btn-reset").onclick=function(){
+    var s=cur(); if(!s.messages.length) return;
+    if(!confirm("清空当前对话？库和已下载文件不受影响。")) return;
+    s.messages=[]; s.title="新对话"; save(); renderAll();
+    fetch(BASE+"/sessions/"+encodeURIComponent(state.active),{method:"DELETE"});
+  };
+  $("btn-health").onclick=function(){
+    fetch("/health").then(function(r){return r.json();}).then(function(b){
+      toast("服务正常："+b.status);
+    }).catch(function(){ toast("服务不可达"); });
+  };
+  $("btn-status").onclick=function(){
+    fetch(BASE+"/tools").then(function(r){return r.json();}).then(function(b){
+      toast("可用工具 "+(b.tools||[]).length+" 个："+(b.tools||[]).join("、"));
+    }).catch(function(){ toast("服务不可达"); });
+  };
+
+  renderScope();
+  loadCategories();
+  renderAll();
+  $("input").focus();
+})();
+</script>
+</body>
+</html>

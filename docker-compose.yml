@@ -1,0 +1,17 @@
+# 用途：容器只做"验证环境"——把密钥/数据挂进去，但不打进镜像。
+# 构建/运行：docker compose run --rm verify
+# 交互式调试：docker compose run --rm verify bash
+services:
+  verify:
+    build: .
+    volumes:
+      # .env 只读挂载：容器能读到 DeepSeek 密钥，但镜像里不含它（.dockerignore 已排除）
+      - ./.env:/app/.env:ro
+      # 下载/知识库数据挂出来，容器销毁不丢
+      - ./data:/app/data
+      # HuggingFace 缓存挂出来，docling 模型/HF 模型只下一次，重建容器不重下
+      - ./data/hf-cache:/root/.cache/huggingface
+    environment:
+      # docling/transformers 首次下载走国内镜像，避免卡在 huggingface.co
+      - HF_ENDPOINT=https://hf-mirror.com
+    command: python -m pytest -q

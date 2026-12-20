@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -16,6 +17,10 @@ from pypdf.errors import PdfReadError
 from paper_evidence_qa.ingest.errors import IngestError
 from paper_evidence_qa.ingest.textnorm import normalize_text
 from paper_evidence_qa.schemas.common import ErrorCode
+
+# 部分出版 PDF 不规范（重复的 /Ascent 定义、startxref 写法），pypdf 会逐条打 warning 刷屏终端。
+# 解析器对这些情况本身是容错继续的，不影响文本提取；这里静音 warning，只保留真实错误。
+logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 PARSER_NAME = "pypdf"
 

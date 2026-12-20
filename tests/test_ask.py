@@ -98,7 +98,9 @@ class TestPrintResult:
         out = capsys.readouterr().out
 
         # 单作者不加"等"：写"张三 等"会暗示还有别的作者，是错误信息
+        # 块序号区分同页多块（make_hit(1) 的 chunk_index 由夹具决定）
         assert "张三 (2024) p.1" in out
+        assert "块" in out
 
     def test_refusal_shows_reason_only(self, capsys: pytest.CaptureFixture[str]) -> None:
         result = build_result([], [make_hit(1)], summary="证据里没有相关信息。", answerable=False)

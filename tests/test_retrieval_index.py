@@ -173,3 +173,101 @@ class TestEmbeddingModelBinding:
         store = VectorStore(tmp_path / "kb.db")
         report = index_chunks(store, _FakeEmbedder(), _chunks(3))
         assert report.embedded == 3
+
+
+class TestCrossVersionVectorReuse:
+    """新增论文产生新版本时，旧块向量跨版本复用，只编码新增块。
+
+    这是"每加一篇就全库重编码"的治本测试：chunk_id 由内容哈希确定性派生，
+    跨版本稳定；旧块在旧版本已有向量，新版本应直接复制而非重新调模型。
+    """
+
+    V1 = "kb_version0001"
+    V2 = "kb_version0002"
+
+    @staticmethod
+    def _kb_store_with_versions(tmp_path) -> KBStore:
+        store = KBStore(tmp_path / "kb.db")
+
+        def add(version: str, count: int) -> None:
+            store.save_ingest(
+                SimpleNamespace(
+                    kb_version=KBVersion(
+                        kb_version=version,
+                        built_at="2026-12-19T00:00:00+00:00",
+                        paper_count=1,
+                        chunk_count=count,
+                        parser_name="pypdf",
+                        parser_version="6.21.1",
+                        chunk_strategy="fixed-v2",
+                        chunk_size=600,
+                        chunk_overlap=100,
+                    ),
+                    papers=[],
+                    chunks=[],
+                )
+            )
+
+        add(TestCrossVersionVectorReuse.V1, 3)
+        add(TestCrossVersionVectorReuse.V2, 4)
+        return store
+
+    def test_new_version_reuses_old_vectors_only_encodes_new_chunks(self, tmp_path):
+        kb_store = self._kb_store_with_versions(tmp_path)
+        vector_store = VectorStore(tmp_path / "kb.db")
+        v1 = TestCrossVersionVectorReuse.V1
+        v2 = TestCrossVersionVectorReuse.V2
+
+        # v1 建索：3 块全编码
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(3, kb_version=v1), kb_store=kb_store)
+
+        # v2 含同样的 chunk 0/1/2 + 新增 chunk 3：应只编码 chunk 3
+        emb = _FakeEmbedder()
+        chunks_v2 = _chunks(4, kb_version=v2)
+        report = index_chunks(vector_store, emb, chunks_v2, kb_store=kb_store)
+
+        assert report.embedded == 1, "只应编码新增的 1 块"
+        assert report.skipped == 3, "旧版本的 3 块应复用向量"
+        assert len(emb.seen) == 1, "模型只被调用一次（新增块）"
+        assert vector_store.count(v2, model_name="fake-4d") == 4, "v2 应有全部 4 块向量"
+
+    def test_reused_vector_equals_original(self, tmp_path):
+        """复用不能改向量内容——v2 的旧块向量必须与 v1 完全一致。"""
+        kb_store = self._kb_store_with_versions(tmp_path)
+        vector_store = VectorStore(tmp_path / "kb.db")
+        v1 = TestCrossVersionVectorReuse.V1
+        v2 = TestCrossVersionVectorReuse.V2
+
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(3, kb_version=v1), kb_store=kb_store)
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(4, kb_version=v2), kb_store=kb_store)
+
+        old_ids, old_vectors = vector_store.load_matrix(v1, model_name="fake-4d")
+        new_ids, new_vectors = vector_store.load_matrix(v2, model_name="fake-4d")
+        # 两版都按 chunk_id 升序，前 3 个 id 相同 → 对应向量应完全一致
+        assert old_ids == new_ids[:3], "旧版本的 chunk_id 应出现在新版本前三位"
+        assert np.allclose(old_vectors, new_vectors[:3]), "复用的 3 块向量应与 v1 完全一致"
+
+    def test_notify_reports_post_reuse_pending_not_total(self, tmp_path):
+        """进度通知要报复用后真正要编码的块数，不能报整版块数。
+
+        2026-12-19 实测：加 2 篇论文入库后，回答里仍说"全部 1504 块编码 20 分钟"。
+        根因之一是提前提示用的是 pending_chunk_ids（复用前=整版），而不是
+        index_chunks 内部复用后的真实待编码数。这里把"notify 拿到的数"钉死。
+        """
+        kb_store = self._kb_store_with_versions(tmp_path)
+        vector_store = VectorStore(tmp_path / "kb.db")
+        v1 = TestCrossVersionVectorReuse.V1
+        v2 = TestCrossVersionVectorReuse.V2
+
+        index_chunks(vector_store, _FakeEmbedder(), _chunks(3, kb_version=v1), kb_store=kb_store)
+
+        seen: list[tuple[int, int]] = []
+        index_chunks(
+            vector_store,
+            _FakeEmbedder(),
+            _chunks(4, kb_version=v2),
+            kb_store=kb_store,
+            notify=lambda pending, total: seen.append((pending, total)),
+        )
+
+        assert seen == [(1, 4)], "notify 应报复用后的 1 块待编码 / 全版 4 块，不是 4/4"

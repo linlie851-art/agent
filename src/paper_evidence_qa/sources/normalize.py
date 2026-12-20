@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from typing import Any, Iterable, Sequence
+from typing import Annotated, Any, Iterable, Sequence
+from urllib.parse import urlsplit
+
+from pydantic import StringConstraints
 
 from paper_evidence_qa.ids import deterministic_id
 from paper_evidence_qa.schemas import BaseSchema, DocType, OAStatus, ShortText
@@ -63,7 +66,11 @@ class OAResolution(BaseSchema):
     """开放获取状态的归一化结论。``oa_evidence`` 必须能说明"凭什么这么判"。"""
 
     oa_status: OAStatus
-    oa_url: ShortText | None = None
+    oa_url: Annotated[str, StringConstraints(min_length=1, max_length=2048)] | None = None
+    """下载链接。上限与 ``PaperRecord.oa_url`` 一致（2048）——中文期刊的链接经
+    百分号编码后轻易超过 ``ShortText`` 的 256，用 256 会把合法链接整条拒掉
+    （2026-12-19 实测「大模型幻觉」OpenAlex 整页被这一处打挂）。"""
+
     oa_evidence: ShortText
 
 
@@ -316,6 +323,18 @@ def derive_paper_id(
     return deterministic_id("ppr", key)
 
 
+def _evidence_host(url: str) -> str:
+    """证据字段里只写链接的主机名，上限 120 字符。
+
+    完整链接已存在 ``oa_url``；``oa_evidence`` 是 ``ShortText``（256）。
+    中文期刊的 PDF 链接经百分号编码后一条就超 256，整条拼进证据会让整条
+    记录校验失败（2026-12-19 实测 OpenAlex 整页 25 条归零）——所以只留
+    主机名，长度恒定且足够回答"链接来自哪家"。
+    """
+    host = urlsplit(url).netloc
+    return (host or url)[:120]
+
+
 def resolve_oa_status(
     *,
     is_open: bool | None,
@@ -338,7 +357,7 @@ def resolve_oa_status(
             return OAResolution(
                 oa_status=OAStatus.OPEN,
                 oa_url=url,
-                oa_evidence=f"{source}.open_access=true, url={url}",
+                oa_evidence=f"{source}.open_access=true, url_host={_evidence_host(url)}",
             )
         return OAResolution(
             oa_status=OAStatus.UNKNOWN,
@@ -368,7 +387,8 @@ def resolve_oa_status(
             oa_status=OAStatus.UNKNOWN,
             oa_url=None,
             oa_evidence=(
-                f"{source} 未提供开放获取标记，仅见链接 {url}，保守按未核查处理"
+                f"{source} 未提供开放获取标记，仅见链接 host={_evidence_host(url)}，"
+                "保守按未核查处理"
             ),
         )
 

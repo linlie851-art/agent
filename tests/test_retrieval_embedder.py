@@ -21,8 +21,10 @@ from paper_evidence_qa.retrieval.embedder import (
     MODEL_ENV_VAR,
     BGEM3Embedder,
     Embedder,
+    DEVICE_ENV_VAR,
     EmbeddingError,
     l2_normalize,
+    resolve_device,
     resolve_model_dir,
 )
 
@@ -170,6 +172,45 @@ def test_l2_normalize_handles_zero_row():
     matrix = l2_normalize(np.array([[3.0, 4.0], [0.0, 0.0]], dtype=np.float32))
     assert np.allclose(matrix[0], [0.6, 0.8], atol=1e-6)
     assert np.allclose(matrix[1], [0.0, 0.0])
+
+
+# ---------- device 选择（auto / cpu / cuda） ----------
+
+
+def test_resolve_device_auto_prefers_cuda():
+    assert resolve_device("auto", cuda_available=True) == "cuda"
+
+
+def test_resolve_device_auto_falls_back_to_cpu():
+    assert resolve_device("auto", cuda_available=False) == "cpu"
+
+
+def test_resolve_device_explicit_cpu_always_cpu():
+    assert resolve_device("cpu", cuda_available=True) == "cpu"
+    assert resolve_device("cpu", cuda_available=False) == "cpu"
+
+
+def test_resolve_device_explicit_cuda_without_gpu_raises():
+    """显式要 GPU 但没有，必须明确报错，不静默降级到 CPU。"""
+    with pytest.raises(EmbeddingError, match="cuda"):
+        resolve_device("cuda", cuda_available=False)
+
+
+def test_resolve_device_explicit_cuda_with_gpu_ok():
+    assert resolve_device("cuda", cuda_available=True) == "cuda"
+
+
+def test_device_env_var_overrides_auto(monkeypatch):
+    """环境变量可在不改代码的情况下强制 CPU（做 CPU/GPU 对照实验）。"""
+    monkeypatch.setenv(DEVICE_ENV_VAR, "cpu")
+    emb = BGEM3Embedder(model_dir="unused")
+    assert emb._device_requested == "cpu"
+
+
+def test_explicit_device_wins_over_env(monkeypatch):
+    monkeypatch.setenv(DEVICE_ENV_VAR, "cpu")
+    emb = BGEM3Embedder(model_dir="unused", device="cuda")
+    assert emb._device_requested == "cuda"
 
 
 def test_l2_normalize_accepts_1d_input():

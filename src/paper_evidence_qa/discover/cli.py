@@ -201,12 +201,14 @@ def _run_ingest_only(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    identity = kb = None
+    identity = kb = record_store = None
     if args.db is not None:
         from paper_evidence_qa.storage.identity_store import IdentityStore
         from paper_evidence_qa.storage.kb_store import KBStore
+        from paper_evidence_qa.storage.retrieval_store import RetrievalStore
 
         identity, kb = IdentityStore(args.db), KBStore(args.db)
+        record_store = RetrievalStore(args.db)
 
     try:
         print(f"检索「{args.query}」…", file=sys.stderr)
@@ -220,6 +222,8 @@ def _run(args: argparse.Namespace) -> int:
             mailto=args.mailto,
             identity=identity,
             kb=kb,
+            check_links=args.check_links,
+            record_store=record_store,
         )
         if not run.views:
             print("没有检索到候选：换个查询词，或检查网络与上游可用性", file=sys.stderr)
@@ -297,6 +301,8 @@ def _run(args: argparse.Namespace) -> int:
             identity.close()
         if kb is not None:
             kb.close()
+        if record_store is not None:
+            record_store.close()
 
 
 def _save_identities(
@@ -586,6 +592,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--oa-only", action="store_true",
         help="只向上游要开放获取结果（会隐藏'非 OA'这一类原因，默认关）",
+    )
+    parser.add_argument(
+        "--check-links", action="store_true",
+        help="展示前逐个探测'可下载'链接是否真能打开（只读文件头，不落盘；"
+             "打不开的标为'链接打不开'）。对话式 Agent 默认开启，命令行默认关以保持可复现",
     )
     parser.add_argument(
         "--pick", default=None,

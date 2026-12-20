@@ -24,7 +24,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Annotated, Any, Callable, ClassVar, Mapping, Sequence
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from paper_evidence_qa.schemas import (
     BaseSchema,
@@ -329,6 +329,46 @@ class SourceAdapter(ABC):
         """解析响应，产出归一化候选。解析不了的记录跳过并记告警，不让整页失败。"""
 
     # ---------------------------------------------------------------- 内部
+
+    def _collect_candidates(
+        self,
+        items: Sequence[Any],
+        build_one: Callable[
+            [Any], tuple[SourceCandidate | None, list[WarningItem], str | None]
+        ],
+    ) -> tuple[list[SourceCandidate], list[WarningItem]]:
+        """逐条调用 ``build_one`` 组装候选，**单条校验失败只跳过该条**。
+
+        字段校验失败（``ValidationError``）是上游数据问题，不是程序缺陷：
+        一条超长/畸形记录不该把同页其余合法记录一起带走——2026-12-19 实测
+        一条中文期刊长链接让 OpenAlex 整页 25 条归零（冒泡成 internal_error）。
+        其他异常仍向上抛，由 ``_safe_fetch`` 记为 internal_error，不伪装成数据问题。
+        被跳过的条数由 ``fetch`` 用 ``raw_count - len(candidates)`` 统一计为
+        ``records_skipped`` 告警，这里只额外补一条具体原因。
+        """
+        candidates: list[SourceCandidate] = []
+        warnings: list[WarningItem] = []
+        for raw in items:
+            try:
+                candidate, extra, _reason = build_one(raw)
+            except ValidationError as exc:
+                first = exc.errors()[0] if exc.errors() else {}
+                location = ".".join(str(part) for part in first.get("loc", ())) or "?"
+                warnings.append(
+                    WarningItem(
+                        code="record_invalid",
+                        message=(
+                            f"{self.name.value} 有一条记录字段校验失败，已跳过"
+                            f"（{location}: {first.get('msg', '校验失败')}）"
+                        ),
+                        details={"source": self.name.value, "field": location},
+                    )
+                )
+                continue
+            warnings.extend(extra)
+            if candidate is not None:
+                candidates.append(candidate)
+        return candidates, warnings
 
     def _elapsed_ms(self, started: float) -> int:
         return max(0, int(round((self._monotonic() - started) * 1000)))

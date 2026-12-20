@@ -213,6 +213,52 @@ def test_openalex_success_with_zero_results_is_not_an_error() -> None:
     assert result.candidates == []
 
 
+def test_openalex_one_invalid_record_does_not_discard_the_page() -> None:
+    """单条字段校验失败只跳过该条，同页其他合法记录必须保留。
+
+    2026-12-19 实测：中文期刊一条超长链接触发 ValidationError，
+    冒泡成 ``internal_error``，OpenAlex 整页 25 条一起归零。
+    """
+    import json
+
+    long_url = "https://example.org/" + "a" * 2100 + ".pdf"
+    payload = {
+        "results": [
+            {
+                "id": "https://openalex.org/W1",
+                "title": "Valid Record",
+                "publication_year": 2024,
+                "open_access": {"is_oa": True, "oa_url": "https://example.org/ok.pdf"},
+                "best_oa_location": {"pdf_url": "https://example.org/ok.pdf"},
+                "cited_by_count": 1,
+                "ids": {},
+                "type": "article",
+            },
+            {
+                "id": "https://openalex.org/W2",
+                "title": "Bad Record",
+                "publication_year": 2024,
+                "open_access": {"is_oa": True, "oa_url": long_url},
+                "best_oa_location": {"pdf_url": long_url},
+                "cited_by_count": 1,
+                "ids": {},
+                "type": "article",
+            },
+        ]
+    }
+    adapter, _ = make_adapter(
+        OpenAlexAdapter, {OPENALEX_URL: json.dumps(payload)}
+    )
+    result = adapter.fetch(make_query())
+
+    assert result.ok is True, f"单条坏记录不应让整页失败：{result.error}"
+    assert result.raw_count == 2
+    assert len(result.candidates) == 1
+    assert result.candidates[0].paper.title == "Valid Record"
+    assert result.skipped_count == 1
+    assert any(w.code == "records_skipped" for w in result.warnings)
+
+
 # ================================================================ Crossref
 
 

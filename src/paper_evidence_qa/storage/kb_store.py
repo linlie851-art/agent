@@ -74,7 +74,10 @@ class KBStore:
     """本地知识库存储入口。``db_path`` 指向 SQLite 文件（不存在则创建）。"""
 
     def __init__(self, db_path: Path | str) -> None:
-        self._conn = sqlite3.connect(str(db_path))
+        # FastAPI 的 sync 端点跑在线程池里，同一会话的上下文（含本连接）会被不同线程复用；
+        # 默认 check_same_thread=True 会抛 ProgrammingError。sqlite3.threadsafety==3
+        # （serialized）下连接允许跨线程使用，故显式关闭该检查。
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._migrate_legacy_chunks()
         self._conn.executescript(_SCHEMA)

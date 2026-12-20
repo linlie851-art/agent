@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 
 from paper_evidence_qa.retrieval.bm25 import BM25Index, bm25_search
@@ -58,6 +58,7 @@ class Retriever:
         rrf_k: int = DEFAULT_RRF_K,
         weights: Mapping[str, float] | None = None,
         metadata_store=None,  # noqa: ANN001 — 只需有 load_metadata(paper_ids)
+        hyde=None,  # noqa: ANN001 — HyDEExpander；不注入则 use_hyde=True 会报错
     ) -> None:
         if embedder is not None and embedder.model_name != model_name:
             raise ValueError(
@@ -72,8 +73,12 @@ class Retriever:
         self._vector_store = vector_store
         self._embedder = embedder
         self._metadata_store = metadata_store
+        self._hyde = hyde
         self._semantic_index: SemanticIndex | None = None
         self._bm25_index: BM25Index | None = None
+        self._all_chunks = None
+        self._scoped_semantic: dict[frozenset[str], SemanticIndex] = {}
+        self._scoped_bm25: dict[frozenset[str], BM25Index] = {}
         self._version_checked = False
 
     # ---------- 懒加载 ----------
@@ -102,9 +107,40 @@ class Retriever:
     def bm25_index(self) -> BM25Index:
         """首次构建时读全版 chunk 文本（2.6k 块 ≈ 3 MB），之后常驻内存。"""
         if self._bm25_index is None:
-            _, chunks = self._kb_store.load_kb(self.kb_version)
+            chunks = self._load_all_chunks()
             self._bm25_index = BM25Index.build(chunks, kb_version=self.kb_version)
         return self._bm25_index
+
+    def _load_all_chunks(self) -> list:  # noqa: ANN401 — Chunk 列表，避免与 schemas 耦合
+        if self._all_chunks is None:
+            _, chunks = self._kb_store.load_kb(self.kb_version)
+            self._all_chunks = list(chunks)
+        return self._all_chunks
+
+    def _scoped_bm25_index(self, scope: frozenset[str]) -> BM25Index:
+        """类别/临时范围专用的 BM25 索引：只在子集语料上统计 idf 与平均长度。
+
+        BM25 的 idf、文档长度归一化都是语料级统计。拿全库索引排序再按论文过滤，
+        子集外的常用词会压低子集内词项的 idf，名次已经不是"这个类别里的名次"。
+        """
+        cached = self._scoped_bm25.get(scope)
+        if cached is None:
+            subset = [chunk for chunk in self._load_all_chunks() if chunk.paper_id in scope]
+            cached = BM25Index.build(subset, kb_version=self.kb_version)
+            self._scoped_bm25[scope] = cached
+        return cached
+
+    def _scoped_semantic_index(self, scope: frozenset[str]) -> SemanticIndex:
+        cached = self._scoped_semantic.get(scope)
+        if cached is None:
+            subset_ids = {
+                chunk.chunk_id
+                for chunk in self._load_all_chunks()
+                if chunk.paper_id in scope
+            }
+            cached = self.semantic_index.subset(subset_ids)
+            self._scoped_semantic[scope] = cached
+        return cached
 
     def _ensure_version(self) -> None:
         # 版本不存在必须报 KeyError：静默返回 [] 会让"库是空的"和"版本写错了"
@@ -122,8 +158,21 @@ class Retriever:
         mode: str = MODE_SEMANTIC,
         k: int = DEFAULT_K,
         candidate_k: int | None = None,
+        use_hyde: bool = False,
+        on_hypothesis: Callable[[str], None] | None = None,
+        paper_scope: Collection[str] | None = None,
     ) -> list[Hit]:
-        """返回按相关度排序的 ``Hit``；``mode`` 决定走哪几路。"""
+        """返回按相关度排序的 ``Hit``；``mode`` 决定走哪几路。
+
+        ``use_hyde=True`` 时先用注入的改写器把问题写成假设论文段落：
+        语义路用该段落编码（更接近论文正文的用词与落点），BM25 路仍用原问题
+        （假设段落里的猜测术语会污染词法匹配）。假设段落通过 ``on_hypothesis``
+        回调交给调用方留痕，不改 ``Hit`` 的结构。
+
+        ``paper_scope`` 是论文 ID 集合（类别过滤或自定义临时范围）：语义路取
+        这些论文的向量子集再打分，BM25 在这些论文的子集语料上重建索引再打分；
+        两路都**不会**先全库排序再过滤。传空集合返回空列表，不静默回退全库。
+        """
         text = (query or "").strip()
         if not text:
             raise ValueError("查询不能为空")
@@ -137,17 +186,45 @@ class Retriever:
 
         self._ensure_version()
 
+        scope: frozenset[str] | None = (
+            frozenset(paper_scope) if paper_scope is not None else None
+        )
+        if scope is not None and not scope:
+            return []
+
+        semantic_query = text
+        if use_hyde:
+            # 没注入改写器就报错，不静默退回原问题——否则"开了 HyDE"与"没开"看起来一样
+            if self._hyde is None:
+                raise ValueError(
+                    "启用了 HyDE（use_hyde=True），但 Retriever 没有注入改写器；"
+                    "构造时传入 hyde=HyDEExpander(chat)"
+                )
+            hypothesis = self._hyde.expand(text)
+            if on_hypothesis is not None:
+                on_hypothesis(hypothesis)
+            semantic_query = hypothesis
+
         if normalized == MODE_SEMANTIC:
-            hits = semantic_search(self.semantic_index, self.embedder, text, k=k)
+            index = (
+                self.semantic_index
+                if scope is None
+                else self._scoped_semantic_index(scope)
+            )
+            hits = semantic_search(index, self.embedder, semantic_query, k=k)
             return self._with_metadata(hits)
 
         if candidate_k is None:
             candidate_k = max(k * CANDIDATE_FACTOR, CANDIDATE_FLOOR)
+        semantic_index = (
+            self.semantic_index if scope is None else self._scoped_semantic_index(scope)
+        )
+        bm25_index = self.bm25_index if scope is None else self._scoped_bm25_index(scope)
         rankings = {
             "semantic": semantic_search(
-                self.semantic_index, self.embedder, text, k=candidate_k
+                semantic_index, self.embedder, semantic_query, k=candidate_k
             ),
-            "bm25": bm25_search(self.bm25_index, text, k=candidate_k),
+            "bm25": bm25_search(bm25_index, text, k=candidate_k),
         }
         fused = rrf_fuse(
             rankings,

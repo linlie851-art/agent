@@ -32,6 +32,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from paper_evidence_qa.agent.followups import (
+    FOLLOWUP_LIMIT,
+    describe_turn,
+    suggest_followups as generate_followups,
+)
 from paper_evidence_qa.agent.tools import (
     SYSTEM_PROMPT,
     Tool,
@@ -181,9 +186,11 @@ class ChatAgent:
         confirm: Callable[[ToolCall], bool] | None = None,
         gated_tools: Sequence[str] = GATED_TOOLS,
         trace: Callable[[str], None] | None = None,
+        context: Any | None = None,
     ) -> None:
         self._chat = chat
         self._registry = registry
+        self._context = context
         self._system_prompt = system_prompt
         self.max_steps = max_steps
         self.max_tool_calls = max_tool_calls
@@ -196,6 +203,10 @@ class ChatAgent:
         self._gated = frozenset(gated_tools)
         self._trace = trace or (lambda message: None)
         self._messages: list[ChatMessage] = [ChatMessage("system", system_prompt)]
+        # 最近一轮：追问建议要用"刚问了什么、刚答了什么、用了哪些工具"，
+        # 这些信息只在内存里留一份，不进 messages，也不落库。
+        self.last_question: str = ""
+        self.last_turn: AgentTurn | None = None
 
     # ------------------------------------------------------------ 只读视图
 
@@ -215,12 +226,53 @@ class ChatAgent:
         """运行时切换确认门（REPL 的 ``/confirm off``）。``None`` 表示不拦。"""
         self._confirm = confirm
 
+    def set_scope(
+        self,
+        *,
+        category: str | None = None,
+        custom: str | None = None,
+    ) -> None:
+        """设置本轮对话的检索范围（类别或自定义词）。每次请求都会调用并覆盖。"""
+        setter = getattr(self._context, "set_scope", None)
+        if callable(setter):
+            setter(category=category, custom=custom)
+
     def specs(self) -> list[ToolSpec]:
         return self._registry.specs()
 
     def reset(self) -> None:
         """清空对话，保留系统提示。库和下载文件不受影响——这里只是忘掉聊过什么。"""
         self._messages = [ChatMessage("system", self._system_prompt)]
+        self.last_question = ""
+        self.last_turn = None
+
+    def scope_text(self) -> str:
+        """当前检索范围的人话描述，给追问建议当上下文。"""
+        category = getattr(self._context, "scope_category", None)
+        custom = getattr(self._context, "scope_custom", None)
+        if category:
+            return f"仅「{category}」类别"
+        if custom:
+            return f"自定义关键词「{custom}」（仅本次）"
+        return "全库"
+
+    def suggest_followups(self, *, limit: int = FOLLOWUP_LIMIT) -> list[str]:
+        """为刚刚结束的一轮生成追问建议（独立的一次模型调用）。
+
+        还没有对话时返回空列表；模型失败/输出不合格抛 ``FollowUpError``，
+        由调用方（REST 端点）转成明确的失败说明——这里不静默吞掉。
+        这次调用**不写进** ``messages``、不计入上一轮 token：建议不是对话内容。
+        """
+        if self.last_turn is None:
+            return []
+        return generate_followups(
+            self._chat,
+            question=self.last_question,
+            reply=self.last_turn.reply,
+            tools=describe_turn(self.last_turn),
+            scope=self.scope_text(),
+            limit=limit,
+        )
 
     # ------------------------------------------------------------ 主循环
 
@@ -231,6 +283,7 @@ class ChatAgent:
 
         self._messages.append(ChatMessage("user", question))
         self._trim()
+        self.last_question = question
 
         specs = self._registry.specs()
         steps: list[AgentStep] = []
@@ -255,13 +308,15 @@ class ChatAgent:
                     self._messages, temperature=self.temperature, tools=specs
                 )
             except ChatError as exc:
-                return AgentTurn(
-                    reply=f"模型调用失败：{exc.message}",
-                    steps=steps,
-                    stopped="model_error",
-                    ok=False,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                return self._remember(
+                    AgentTurn(
+                        reply=f"模型调用失败：{exc.message}",
+                        steps=steps,
+                        stopped="model_error",
+                        ok=False,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
                 )
 
             prompt_tokens += result.prompt_tokens
@@ -271,12 +326,14 @@ class ChatAgent:
                 reply = result.content.strip() or "（模型没有给出文字回答）"
                 self._messages.append(ChatMessage("assistant", reply))
                 self._trim()
-                return AgentTurn(
-                    reply=reply,
-                    steps=steps,
-                    stopped="final",
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+                return self._remember(
+                    AgentTurn(
+                        reply=reply,
+                        steps=steps,
+                        stopped="final",
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                    )
                 )
 
             # assistant 这条必须原样带上 tool_calls 回灌，否则下一轮的 tool 消息
@@ -311,9 +368,16 @@ class ChatAgent:
             steps.append(step)
             self._trim()
 
-        return self._finalize(steps, stopped, prompt_tokens, completion_tokens)
+        return self._remember(
+            self._finalize(steps, stopped, prompt_tokens, completion_tokens)
+        )
 
     # ------------------------------------------------------------ 内部
+
+    def _remember(self, turn: AgentTurn) -> AgentTurn:
+        """记下最近一轮，供 ``suggest_followups`` 使用。"""
+        self.last_turn = turn
+        return turn
 
     def _run(self, call: ToolCall) -> ToolExecution:
         if call.name in self._gated and self._confirm is not None:
@@ -412,7 +476,7 @@ def build_agent(
 
         chat = DeepSeekChat()
     registry = ToolRegistry(list(tools) if tools is not None else build_tools(ctx))
-    return ChatAgent(chat, registry, **options)
+    return ChatAgent(chat, registry, context=ctx, **options)
 
 
 __all__ = [

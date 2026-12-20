@@ -1,158 +1,223 @@
-# 科研文献搜集与证据问答 Agent（S01）
+# 科研文献搜集与证据问答 Agent
 
-课程课题编号 07，AI for Science 类，形态：Agent。
+课程课题编号 07（S01），AI for Science 类，形态：Agent。
 
 ## 一句话说明
 
-系统维护一个本地科研文献知识库，同时可以按需联网搜集合法开放论文。面对一个研究问题时，Agent 先看本地库够不够用，不够就联网补充，最后给出**每条事实都能追溯到原文页码/章节**的回答；证据不足时明确拒答，而不是编一个答案。
+系统维护一个**本地科研文献知识库**，也能按需联网搜集合法开放论文。面对一个研究问题时，Agent 先判断本地库够不够用，不够就联网补充，最后给出**每条事实都能追溯到原文页码/章节**的回答；证据不足时明确拒答，而不是编一个答案。
 
-## 两条独立路径
+两条路径的证据**不得混写**：回答中的每条事实都标明来源类型（全文证据 / 摘要信息 / 模型推断）。
 
-| 路径 | 说明 |
+## 核心特性
+
+- **可追溯问答**：每条事实带 `[n]` 引用，可点开定位到原文页码/章节；无引用不进正文。
+- **对话式 Agent**：说人话即可，模型自己决定调哪个工具、要不要联网、是否继续检索。
+- **类别检索范围**：界面可选择论文类别或自定义范围，过滤在打分前生效，避免中文查询命中无关文献；用户选的范围不会被模型改掉。
+- **论文对比表**：`compare_papers` 把多篇论文按指定字段横向对比成 Markdown 表，每格可追溯到页码，缺字段写 `—` 并注明原因。
+- **追问建议**：每轮回答结束给出 3 条「接着可以问」的建议，点击即发送，为用户提供灵感。
+- **HyDE 查询改写**（默认关闭）：问题口语化/很短时先写假设段落再做向量召回；BM25 仍用原问题。
+- **实时进度**：Web 界面轮询后端真实进度（检索、下载、解析、编码），不是猜时间的静态文案。
+- **增量建版**：新论文入库只编码新增块，旧块向量跨版本复用。
+
+## 技术栈
+
+| 层 | 选型 |
 | --- | --- |
-| 本地文献库检索 | 管理已入库 PDF，解析、分块、索引、召回、重排，产出可定位的全文证据 |
-| 联网文献搜集 | 检索论文元数据、摘要、引用关系与开放全文，去重、识别版本、下载入库 |
+| 生成模型 | DeepSeek（API） |
+| 向量模型 | BGE-M3（本地推理，自动 GPU/CPU） |
+| 向量检索 | NumPy 暴力点积（不引向量数据库） |
+| 结构化 | Pydantic v2（输入/输出/错误/证据全部 schema 校验） |
+| Web / REST | FastAPI + uvicorn（单文件 HTML，零构建、无 CDN） |
 
-两条路径的证据**不得混写**：回答中的每条事实必须标明来源类型（全文证据 / 摘要信息 / 模型推断）。
+## 快速开始
 
-## 项目位置
+### 1. 环境要求
 
-- 项目根目录：`E:\agent_project`（PyCharm 工程，`.idea/` 已就位）。
-- 解释器：`E:\Develop\Anaconda\envs\python_3.13\python.exe`（Python 3.13.16）。
+- Python `>=3.11,<3.14`（推荐 3.13）。
+- 独立虚拟环境，不要在 Anaconda base 环境上直接升级 Python。
 
-### PyCharm 首次打开要做两件事
+### 2. 安装依赖
 
-1. **配置解释器**：`File → Settings → Project: agent_project → Python Interpreter → Add Interpreter → Conda Environment → Existing environment`，选择 `E:\Develop\Anaconda\envs\python_3.13\python.exe`。
-2. **标记源码根目录**：右键 `src` 文件夹 → `Mark Directory as → Sources Root`（变蓝）。这样 `import paper_evidence_qa` 才能被识别，右键运行测试也不会报导入错误。
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS / Linux:
+source .venv/bin/activate
+
+python -m pip install -e ".[dev,embedding]"
+```
+
+`dev` 是 pytest，`embedding` 是 torch + transformers。若 PyPI 的 torch 太慢/太大，先装 CPU 版：
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e ".[dev,embedding]"
+```
+
+有 NVIDIA 显卡时装 CUDA 版可获得数量级加速（代码 `device` 默认 `auto`，有 CUDA 自动用）：
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu132
+```
+
+验收：
+
+```bash
+python -c "import paper_evidence_qa, pydantic, fastapi, torch; print('ok')"
+```
+
+### 3. 配密钥
+
+在项目根目录新建 `.env`，只写一行（用你自己的密钥）：
+
+```dotenv
+DEEPSEEK_API_KEY=sk-你的密钥
+```
+
+验收：
+
+```bash
+python -c "from paper_evidence_qa.env import load_dotenv; print(bool(load_dotenv('.env').get('DEEPSEEK_API_KEY')))"
+```
+
+> 密钥通过环境变量或 `.env` 读取，**已加入 `.gitignore`，不会提交**。环境变量优先级高于 `.env`。
+
+### 4. 准备数据
+
+仓库**不包含**知识库数据和向量模型（体积大、含本机状态），需自行备好：
+
+| 目录/文件 | 作用 | 必需 |
+| --- | --- | --- |
+| `data/kb.sqlite3` | 已入库论文、分块与向量；没有它本地问答是空库 | 本地问答必需 |
+| `data/models/bge-m3/` | BGE-M3 权重，代码用 `local_files_only=True` 加载，不联网下载 | 必需 |
+| `data/files/` | 已下载的 PDF；仅在重新入库/解析时才用 | 可选 |
+
+下载 BGE-M3（国内镜像）：
+
+```bash
+# Windows PowerShell 下先设镜像与禁用 XET:
+$env:HF_ENDPOINT="https://hf-mirror.com"
+$env:HF_HUB_DISABLE_XET="1"
+huggingface-cli download BAAI/bge-m3 --local-dir data/models/bge-m3
+```
+
+也可用环境变量 `PAPER_QA_EMBEDDING_DIR` 指向别处的模型目录。
+
+验收：
+
+```bash
+python -c "from paper_evidence_qa.retrieval.embedder import resolve_model_dir; print(resolve_model_dir())"
+```
+
+### 5. 启动
+
+**必须在项目根目录**（`data/kb.sqlite3` 是相对路径）：
+
+```bash
+python -m uvicorn paper_evidence_qa.api.app:app --host 127.0.0.1 --port 8000
+```
+
+浏览器打开 `http://127.0.0.1:8000`，发一句人话即可。验收：输入「库里有几篇论文」，Agent 返回带工具轨迹的回答。
+
+## 使用方式
+
+### Web 界面（推荐）
+
+对话式（ChatGPT 风格：左侧会话列表 + 右侧气泡 + 底部输入框），单文件 HTML，无构建步骤。
+
+- 左侧「New Chat」新建会话，每条会话一个 `session_id`（存浏览器 localStorage），刷新不丢；同会话内多次对话共享记忆与检索快照，指代（「那第 7 篇呢」）才成立。
+- 输入区上方选论文类别或自定义检索范围；回答下方「接着可以问」给出 3 条可点击的追问建议。
+- 回答下方「用了 N 次工具」可点开看轨迹；右上角 ⟳ 清空当前对话（库和文件不受影响）。
+
+### 命令行对话
+
+```bash
+python -m paper_evidence_qa.chat                       # 交互模式（多轮、能指代上文）
+python -m paper_evidence_qa.chat "找几篇讲 chunk size 的论文"   # 单次问答
+```
+
+REPL 命令：`/status`（库状态）、`/tools`（工具清单）、`/trace on|off`（工具轨迹）、`/confirm on|off`（写操作确认）、`/reset`（清空上下文）。
+
+### 批量实验入口
+
+```bash
+python -m paper_evidence_qa.discover "RAG chunk size" --limit 20          # 只列候选
+python -m paper_evidence_qa.discover "chunking strategies" --title "chunk size" --download --ingest --db data/kb.sqlite3
+python -m paper_evidence_qa.ask "chunk size 如何影响检索质量"              # 只问答，不联网
+python -m evals.cli --dataset fixtures/eval_set_v1.json --mode hybrid --k 5   # 评估对照
+```
+
+### HyDE（可选）
+
+```bash
+python -m paper_evidence_qa.ask "chunk size 如何影响检索质量" --hyde       # 单次问答开启
+python -m evals.cli --dataset fixtures/eval_set_v1.json --mode hybrid --k 5 --hyde
+# Web/Agent 默认开启：设环境变量 PAPER_QA_HYDE=1
+```
+
+Agent 的 `ask_library` 工具也接受 `use_hyde: true|false`，模型会在问题很口语化时自行决定。
+
+## Agent 工具
+
+| 工具 | 作用 | 写操作 |
+| --- | --- | --- |
+| `library_status` | 库里多少篇/多少块/当前版本、类别与篇数 | 否 |
+| `search_papers` | 联网检索论文元数据、摘要、引用关系与开放全文候选 | 否 |
+| `download_papers` | 按检索结果编号下载可合法获取的开放论文 | 是 |
+| `ingest_papers` | 解析、分块、建版入库 | 是 |
+| `ask_library` | 带 `[n]` 引用回答，支持 `paper` 单篇、`collection` 类别范围、`use_hyde` | 否 |
+| `compare_papers` | 多篇论文横向对比 Markdown 表，每格可追溯页码 | 否 |
+
+写操作（下载/入库）默认要人在终端按 `y` 确认；批处理用 `--yes` 显式关掉。
 
 ## 目录结构
 
 ```text
 .
 ├── src/paper_evidence_qa/      业务代码
-│   ├── ids.py                  标识生成（M2 起共用）
-│   ├── schemas/                统一数据模型与接口契约（M1）
-│   └── sources/                多源在线检索（M2）
-│       ├── base.py             适配器模板方法与 M2 对外模型
-│       ├── errors.py           适配器异常 → ErrorCode 映射
-│       ├── normalize.py        上游字段归一化纯函数
-│       ├── payload.py          上游 JSON 取值辅助
-│       ├── query.py            检索式构造与结构化筛选
-│       ├── http.py             HTTP 客户端（协议 + httpx 实现 + 缓存包装）
-│       ├── cache.py            SQLite 响应缓存
-│       ├── ratelimit.py        按源最小请求间隔
-│       ├── openalex.py         OpenAlex 适配器
-│       ├── crossref.py         Crossref 适配器
-│       ├── arxiv.py            arXiv 适配器
-│       ├── semantic_scholar.py Semantic Scholar 适配器
-│       └── registry.py         SourceRegistry / SearchService / SearchOutcome
-├── tests/                      单元测试与契约测试
-│   └── fakes.py                可注入的假 HTTP 客户端（测试零网络）
-├── evals/                      评估脚本与评估记录（当前仅规划，不放数据）
+│   ├── schemas/                统一数据模型与接口契约
+│   ├── sources/                多源在线检索（OpenAlex/Crossref/arXiv/Semantic Scholar）
+│   ├── download/               开放获取下载合规层
+│   ├── ingest/                 PDF 解析与分块
+│   ├── retrieval/              索引、向量召回、BM25、HyDE、检索服务
+│   ├── storage/                各类 SQLite 存储（含类别、检索记录）
+│   ├── generation/             DeepSeek 生成层
+│   ├── agent/                  工具注册、对话循环、追问建议
+│   ├── api/                    FastAPI 服务与单文件 Web 界面
+│   └── chat/                   命令行对话入口
+├── tests/                      单元测试与契约测试（零网络）
+├── evals/                      评估脚本与指标
 ├── fixtures/                   固定脱敏测试数据
-│   └── sources/                四个上游的脱敏响应样本
 ├── spec/                       任务规格与状态
-│   ├── 当前开发任务.md
-│   ├── 未来规划.md
-│   ├── 已完成任务.md
-│   └── bug调试文档.md
-├── doc/                        长期说明
-│   ├── 架构设计.md
-│   ├── 接口与字段.md
-│   └── 评估设计.md
+├── doc/                        架构、接口、字段、评估设计
+├── data/                       （gitignore）知识库、模型、下载文件
 ├── AGENTS.md                   项目规则（协作与开发纪律）
 ├── pyproject.toml              依赖与工具配置
 └── README.md
 ```
 
-`spec/` 回答"当前做什么、什么算完成"；`doc/` 回答"系统如何设计、如何接入和使用"。
-
-## 环境要求
-
-- `requires-python = ">=3.11,<3.14"`（见 `pyproject.toml`）。课程规范原写 3.11，本课题实际使用 3.13，属于该范围之内。
-- 依赖锁定见 `pyproject.toml`。
-- 使用独立虚拟环境，不在 Anaconda base 环境上直接升级 Python。
-
-### 本项目实际使用的环境（已验证）
-
-| 项 | 值 |
-| --- | --- |
-| 解释器 | `E:\Develop\Anaconda\envs\python_3.13\python.exe` |
-| Python | 3.13.16 |
-| pydantic | 2.14.0（pydantic-core 2.50.0） |
-| pytest | 8.4.2 |
-| httpx | 0.28.1 |
-
-该环境已跑通全部 993 个用例（`993 passed, 1 skipped`）。换环境后必须重跑，详见 `spec/已完成任务.md` 的验证记录。
-
-M2 的全部测试**不依赖公网**：HTTP 客户端通过注入假实现替换（`tests/fakes.py`），响应使用 `fixtures/sources/` 的脱敏样本。因此断网也能跑全量测试。
-
-## 怎么用（对话式）
-
-不需要背命令行开关——直接说人话，Agent 自己决定调哪个工具。
-
-```bash
-# 交互模式（推荐）：多轮对话，能指代上文
-python -m paper_evidence_qa.chat
-
-# 单次问答
-python -m paper_evidence_qa.chat "找几篇讲 chunk size 对检索影响的论文"
-```
-
-进去以后可以这样聊：
-
-```
-你 > 找 5 篇讲 late chunking 的论文
-    ← 调 search_papers，只列可下载的候选（编号 1..N 连续、年份、引用数、标题），
-      不可下载的压成一行原因分布
-你 > 第 3 篇那篇原始的，下下来
-    ← 调 download_papers，按上表编号下（只对最近一次检索有效）
-你 > 入库，然后用它们说说 late chunking 到底解决什么问题
-    ← 调 ingest_papers 建版，再调 ask_library 带 [n] 引用回答
-```
-
-REPL 内的命令（`/help` 看全）：
-
-| 命令 | 作用 |
-| --- | --- |
-| `/status` | 库里多少篇/多少块/当前版本（直接读库，不花 token） |
-| `/tools` | 能调哪些工具、各收什么参数 |
-| `/trace on\|off` | 每次工具调用是否打印 |
-| `/confirm on\|off` | 下载/入库前是否要你按 y 确认（默认开） |
-| `/reset` | 清空对话上下文（库和文件不动） |
-
-工具共五个：`library_status`、`search_papers`、`download_papers`、`ingest_papers`、`ask_library`。
-写操作（下载/入库）默认要人在终端里按 `y`——批处理时用 `--yes` 显式关掉确认。
-
-命令行入口仍在，用于可复现的批量实验（序号会漂，跨天复现请用标题）：
-
-```bash
-python -m paper_evidence_qa.discover "RAG chunk size" --limit 20          # 只列候选
-python -m paper_evidence_qa.discover "chunking strategies" --title "chunk size" --download --ingest --db data/kb.sqlite3
-python -m paper_evidence_qa.discover x --db data/kb.sqlite3 --ingest-only --chunk-size 600   # 换分块重建
-python -m paper_evidence_qa.ask "chunk size 如何影响检索质量"              # 只问答，不联网
-```
+`spec/` 回答「当前做什么、什么算完成」；`doc/` 回答「系统如何设计、如何接入和使用」。
 
 ## 运行测试
 
 ```bash
-# 用本项目环境的解释器（Windows）
-"E:\Develop\Anaconda\envs\python_3.13\python.exe" -m pytest
-
-# 或先激活环境
-conda activate python_3.13
+python -m pip install -e ".[dev,embedding]"
 python -m pytest
 ```
 
-首次在新环境安装依赖：
+当前结果：**1257 passed, 1 skipped**。全部测试零网络：HTTP 客户端通过注入假实现替换（`tests/fakes.py`），响应使用 `fixtures/sources/` 的脱敏样本，断网也能跑全量。
 
-```bash
-python -m pip install -e ".[dev]"
-```
+## 文档
 
-## 当前进度
+- `doc/接口与字段.md`：REST 契约、字段、类别与检索范围、对比表、追问建议。
+- `doc/架构设计.md`：模块划分与技术决策。
+- `doc/评估设计.md`：评估集、指标与对照实验设计。
+- `spec/当前开发任务.md`：当前进度与验收标准。
+- `AGENTS.md`：开发纪律与安全规则。
 
-- 已完成：M0 项目规范与文档体系、M1 契约层、M2 多源在线检索、M3 下载与合规、M4 去重与版本关系、M5 解析与分块、M6 召回与重排、M7 充分性判断、M8 证据生成、M9 编排（状态机 + **对话式 Agent 层**）。
-- 当前全量测试：`993 passed, 1 skipped`（零网络：上游响应全部来自 `fixtures/`）。
-- 进行中：M10 运行记录（`runs` 表已落库）、M11 评估闭环。
-- 下一步见 `spec/未来规划.md`。
+## 安全说明
+
+- 只下载可合法获取的开放论文，不绕过付费墙；无法获取全文时只保存元数据和链接。
+- 密钥通过环境变量或 `.env` 读取，不提交到仓库；`.env`、`data/`、`.workbuddy/` 等已在 `.gitignore` 中排除。
+- 写操作（下载/入库）需人工确认；事实、评分、结论必须能追溯到证据。

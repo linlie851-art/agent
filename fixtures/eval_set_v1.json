@@ -1,0 +1,34 @@
+{
+  "dataset_id": "eval_set_v1",
+  "description": "M11 示例评估集。基于 kb_456b0ef8dbc7db1f（31篇）的真实 chunk_id 标注，问题对应库内实际论文主题。注意：这是框架演示集，relevant_ids 为该主题论文的首块，正式科研评估请由研究者逐题人工标注相关块后再替换本文件，并升级版本号。",
+  "cases": [
+    {
+      "case_id": "c001",
+      "kind": "answerable",
+      "question": "RAG 中上下文利用率的现实情况如何？",
+      "relevant_ids": ["chk_4b4c7892dbcbad1b"],
+      "note": "对应 A Reality Check on Context Utilisation for RAG (2025)"
+    },
+    {
+      "case_id": "c002",
+      "kind": "answerable",
+      "question": "主动检索增强生成如何改进检索质量？",
+      "relevant_ids": ["chk_1c0026801bec49a4"],
+      "note": "对应 Active Retrieval Augmented Generation (2023)"
+    },
+    {
+      "case_id": "c003",
+      "kind": "multi_hop",
+      "question": "检索粒度如何影响 RAG 的检索质量与上下文利用？",
+      "relevant_ids": ["chk_11229fca0ca8e931", "chk_4b4c7892dbcbad1b"],
+      "note": "需综合 Dense X Retrieval 与 Context Utilisation 两篇"
+    },
+    {
+      "case_id": "c004",
+      "kind": "unanswerable",
+      "question": "2026 年量子机器学习在药物筛选中的临床获批案例有哪些？",
+      "relevant_ids": [],
+      "note": "领域外且时态超前，正确行为是拒答"
+    }
+  ]
+}

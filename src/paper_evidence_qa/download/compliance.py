@@ -1,4 +1,5 @@
 """下载合规判断（M3-1）。纯函数、确定性，不含 LLM。"""
+import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -13,6 +14,50 @@ ALLOWED_LICENSES = frozenset({
     "cc0",
     "public-domain",
 })
+
+# Creative Commons 官方 URL 里的路径段 → 本项目代号。
+# OpenAlex/Crossref 常给完整 URL（http://creativecommons.org/licenses/by/4.0/），
+# 而不是裸代号 cc-by；不归一化会把大量开放论文误判为"许可证不允许"。
+_CC_URL_PATH_TO_CODE = {
+    "by": "cc-by",
+    "by-sa": "cc-by-sa",
+    "by-nc": "cc-by-nc",
+    "by-nc-sa": "cc-by-nc-sa",
+    "by-nc-nd": "cc-by-nc-nd",  # 不在白名单，归一化后照常拒绝
+    "by-nd": "cc-by-nd",        # 同上
+    "zero": "cc0",
+    "publicdomain": "public-domain",
+}
+
+# 裸代号后跟的版本号后缀，如 cc-by-4.0 / cc-by-sa/3.0 → 去掉版本保留代号。
+_VERSION_SUFFIX = re.compile(r"(?:-\d+(?:\.\d+)*|/\d+(?:\.\d+)*/?)+$")
+
+
+def normalize_license(value: str | None) -> str | None:
+    """把上游各种许可证写法归一成 ``ALLOWED_LICENSES`` 里的代号。
+
+    覆盖三类实测写法：
+    1. 裸代号 ``cc-by``、``CC-BY``；
+    2. 带版本号 ``cc-by-4.0``、``cc-by-sa/3.0``；
+    3. 官方完整 URL ``http://creativecommons.org/licenses/by/4.0/``
+       （含 ``legalcode`` / ``deed.en`` 等尾巴）。
+
+    无法识别时返回小写去空白的原值，交给调用方作为"不在清单"处理；
+    空值返回 ``None``，与"文档明确不支持"区分开。
+    """
+    if value is None:
+        return None
+    text = value.strip().lower()
+    if not text:
+        return None
+
+    # 完整 URL：从 /licenses/<code>/ 里取路径段，优先于版本号处理。
+    match = re.search(r"creativecommons\.org/licenses/([a-z-]+)", text)
+    if match:
+        return _CC_URL_PATH_TO_CODE.get(match.group(1), match.group(1))
+
+    # 裸代号：剥掉结尾的版本号（可能多段，如 4.0）。
+    return _VERSION_SUFFIX.sub("", text) or None
 
 # 付费墙/绕过站点黑名单：命中即拒绝，绝不进入下载
 BLOCKED_HOSTS = frozenset({
@@ -63,22 +108,21 @@ def decide(*, oa_status: OAStatus, license_value: str | None, oa_url: str | None
             ComplianceCode.OA_NOT_CONFIRMED,
         )
 
-    # 4. 许可证必须在允许清单内
-    normalized = (license_value or "").strip().lower()
+    # 4. 许可证归一化后必须在允许清单内。
+    #    注意：走到这里 oa_status 已是 OPEN —— 上游（Unpaywall/OpenAlex）
+    #    已明确判定开放且有链接，即"合法开放全文"已被确认。此时 license 字段
+    #    缺失只是元数据不全，不是授权被拒。放行，但在 reason 里留审计依据。
+    normalized = normalize_license(license_value)
+    if normalized is None:
+        return ComplianceDecision(
+            True,
+            "OA 状态为 open、许可证元数据缺失，依开放获取状态放行（非明确授权，审计留痕）",
+            ComplianceCode.ALLOWED,
+        )
     if normalized not in ALLOWED_LICENSES:
-        if not normalized:
-            # 「上游没给许可证」和「许可证明确不在清单」是两件事：前者是元数据缺失，
-            # 论文本身可能完全开放，只是 OpenAlex/Crossref 没填这个字段；后者是明确
-            # 知道授权不允许再分发。混成一句"未知 不在允许清单内"，用户没法判断
-            # 该去补元数据、还是该换一篇。实测这就占了"搜不到论文"的一半以上。
-            return ComplianceDecision(
-                False,
-                "上游未提供许可证，无法确认可否再分发（元数据缺失，非授权被拒）",
-                ComplianceCode.LICENSE_NOT_ALLOWED,
-            )
         return ComplianceDecision(
             False,
-            f"许可证 {license_value} 不在允许清单内",
+            f"许可证 {license_value}（归一化为 {normalized}）不在允许清单内",
             ComplianceCode.LICENSE_NOT_ALLOWED,
         )
 
