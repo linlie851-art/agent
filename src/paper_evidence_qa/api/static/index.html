@@ -173,6 +173,9 @@ button,textarea,input{font:inherit}button{cursor:pointer}button:focus-visible,te
 .toast{position:fixed;z-index:100;left:50%;bottom:96px;transform:translate(-50%,10px);padding:10px 16px;background:#fff;color:#000;
   font:500 10px var(--mono);opacity:0;pointer-events:none;transition:.25s}.toast.show{opacity:1;transform:translate(-50%,0)}
 
+.recover{margin-top:26px;padding:13px 20px;border:1px solid var(--line);background:transparent;color:var(--paper);
+  font:500 10px var(--mono);letter-spacing:.14em;text-transform:uppercase;cursor:pointer;transition:background .2s,color .2s}
+.recover:hover{background:var(--paper);color:#0b0b0b}
 @media(max-width:1050px){
   .research{grid-template-columns:minmax(0,1fr) minmax(360px,.9fr)}.pnode{width:150px}.home-stats{display:none}.home-bottom{grid-template-columns:1fr}
   .brand-sub{display:none}.nav{gap:18px}.hero h1{font-size:10vw}
@@ -428,7 +431,10 @@ function ask(text){
   var payload={message:text,session_id:s.id};if(scope.label)payload.collection=scope.label;
   fetch(BASE+"/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}).then(function(r){if(!r.ok)throw Error("HTTP "+r.status);return r.json()}).then(function(b){
     reply.thinking=false;delete reply.progress;if(b.ok){reply.content=b.reply||"（空回答）";reply.steps=b.steps||[];reply.papers=b.papers||[]}else{reply.error=true;reply.content=b.reply||"请求失败";reply.papers=[]}save();renderResearch();
-  }).catch(function(e){reply.thinking=false;reply.error=true;reply.content="无法连接研究服务："+e.message+"\n请确认 uvicorn 已启动。";reply.papers=[];save();renderResearch()}).finally(function(){busy=false});
+  }).catch(function(e){reply.thinking=false;reply.error=true;reply.papers=[];var m=String(e.message||"");
+    if(m.indexOf("Failed to fetch")>-1||m.indexOf("NetworkError")>-1||m==="offline"){reply.content="连不上后端。请确认 uvicorn 已在本机 8000 端口启动，本界面就会自动转为实时模式。"}
+    else{reply.content="后端已经连上，但问答链路还没就绪（HTTP "+m.replace("HTTP ","")+"）。\n\n通常是这三件事缺一件：\n1. 项目根目录 .env 里没有 DEEPSEEK_API_KEY\n2. data/models/bge-m3/ 下没有 BGE-M3 权重\n3. data/kb.sqlite3 还是空库\n\n补齐后刷新页面即可，本轮不会丢。"}
+    reply.recover=true;save();renderResearch()}).finally(function(){busy=false});
 }
 function renderResearch(){
   var s=current();if(!s)return;var q=lastUser(s),a=lastAnswer(s);if(!q)return;
@@ -455,7 +461,8 @@ function rich(text){
 function renderAnswer(a){
   var box=$("answer-content");if(!a){box.innerHTML="";return}var papers=a.papers||[];$("answer-count").textContent=String(papers.length).padStart(2,"0")+" SOURCES";
   if(a.thinking){var ev=(a.progress||["正在建立证据关系"]);box.innerHTML='<div class="thinking"><div class="thinking-title">Mapping the evidence<span style="color:#888">…</span></div><div class="thinking-bar"></div>'+ev.map(function(e){return'<div class="thinking-line">'+esc(e)+"</div>"}).join("")+"</div>";return}
-  box.innerHTML='<div class="answer-label"><span>ANSWER / 结论</span><span>'+papers.length+' 篇文献支撑</span></div><div class="prose">'+rich(a.content)+"</div>";
+  box.innerHTML='<div class="answer-label"><span>'+(a.error?"DIAGNOSIS / 未就绪":"ANSWER / 结论")+'</span><span>'+papers.length+' 篇文献支撑</span></div><div class="prose">'+rich(a.content)+"</div>";
+  if(a.recover){var rb=document.createElement("button");rb.className="recover";rb.setAttribute("data-recover","");rb.textContent="改用示例数据继续预览 ↗";box.appendChild(rb)}
 }
 function renderFollows(a){var box=$("follows");box.innerHTML="";if(!a||a.thinking||!a.suggestions||!a.suggestions.length)return;var wrap=document.createElement("div");wrap.className="follow-block";wrap.innerHTML='<div class="follow-title">CONTINUE THE INQUIRY</div>';a.suggestions.forEach(function(q){var b=document.createElement("button");b.className="follow";b.textContent=q;b.onclick=function(){ask(q)};wrap.appendChild(b)});box.appendChild(wrap)}
 var positions=[{x:18,y:20},{x:73,y:18},{x:16,y:72},{x:72,y:72},{x:43,y:83},{x:86,y:45}];
@@ -473,7 +480,10 @@ function showHistory(){var html='<div class="drawer"><div class="overlay-head"><
   if(!state.sessions.length)html+='<div class="empty-history">还没有研究记录。<br>从一个值得验证的问题开始。</div>';
   state.sessions.forEach(function(s,i){html+='<button class="session" data-session="'+s.id+'"><span class="snum">'+String(i+1).padStart(2,"0")+'</span><span><span class="stitle">'+esc(s.title)+'</span><span class="sdate" style="display:block">'+new Date(s.at).toLocaleDateString("zh-CN")+' · '+(s.messages||[]).length+' MESSAGES</span></span><span class="del" data-delete="'+s.id+'">×</span></button>'});html+='</div>';showOverlay(html,false)}
 function showLibrary(){var html='<div class="drawer"><div class="overlay-head"><span class="overlay-title">LIBRARY / KNOWLEDGE BASE</span><button class="close" data-close>×</button></div><div class="library-hero"><div class="library-number">'+esc($("home-papers").textContent)+'</div><div class="library-label">RESEARCH PAPERS / '+esc($("home-chunks").textContent)+' CHUNKS</div></div><div style="padding:20px 0 8px;font:500 9px var(--mono);letter-spacing:.12em;color:#777">FILTER RESEARCH SCOPE</div><button class="cat" data-scope=""><span>全部研究文献</span><span>ALL ↗</span></button>';
-  DEMO.categories.forEach(function(c){html+='<button class="cat" data-scope="'+esc(c.label)+'"><span>'+esc(c.label)+'</span><span>'+c.paper_count+' ↗</span></button>'});html+='<div class="library-note">选择类别后，下一轮检索会限制在该范围内。再次选择「全部研究文献」即可恢复。</div></div>';showOverlay(html,false)}
+  var cats=(MODE==="live")?(LIVE.cats||[]):DEMO.categories;
+  cats.forEach(function(c){html+='<button class="cat" data-scope="'+esc(c.label)+'"><span>'+esc(c.label)+'</span><span>'+c.paper_count+' ↗</span></button>'});
+  if(!cats.length)html+='<div class="library-note">知识库暂时没有可选类别。把论文入库后这里会自动出现；也可以先用示例数据浏览界面。</div>';
+  else html+='<div class="library-note">选择类别后，下一轮检索会限制在该范围内。再次选择「全部研究文献」即可恢复。</div>';html+='</div>';showOverlay(html,false)}
 var scope={label:""};
 function newHome(){state.active=null;setView(false);$("nav-canvas").classList.add("on");$("home-input").focus()}
 
@@ -483,10 +493,20 @@ DEMO.examples.forEach(function(q){var b=document.createElement("button");b.class
 $("new-query").onclick=newHome;$("brand").onclick=newHome;$("nav-canvas").onclick=function(){if(current()&&lastUser(current())){setView(true);renderResearch()}else newHome()};$("nav-library").onclick=showLibrary;$("scope-btn").onclick=showLibrary;$("nav-history").onclick=showHistory;
 $("copy-answer").onclick=function(){var s=current(),a=s&&lastAnswer(s);if(!a||!a.content)return toast("还没有可复制的回答");if(navigator.clipboard)navigator.clipboard.writeText(a.content).then(function(){toast("回答已复制")}).catch(function(){toast("复制失败")});else toast("当前环境不支持复制")};
 document.addEventListener("click",function(e){var p=e.target.closest("[data-paper]");if(p){openPaper(p.dataset.paper);return}var sess=e.target.closest("[data-session]");if(sess){var del=e.target.closest("[data-delete]");var id=sess.dataset.session;if(del){state.sessions=state.sessions.filter(function(s){return s.id!==id});save();showHistory();return}state.active=id;save();$("overlay-root").innerHTML="";setView(true);renderResearch();return}var sc=e.target.closest("[data-scope]");if(sc){scope.label=sc.dataset.scope;$("scope-btn").textContent="SCOPE / "+(scope.label||"全部");$("overlay-root").innerHTML="";toast(scope.label?"研究范围："+scope.label:"已恢复全部文献")}});
+document.addEventListener("click",function(e){if(!e.target.closest("[data-recover]"))return;MODE="demo";setStatus(false,"DEMO / LOCAL");var s=current(),q=s&&lastUser(s);if(q){s.messages.pop();save();ask(q.content)}});
 document.addEventListener("keydown",function(e){if(e.key==="Escape")$("overlay-root").innerHTML="";if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();newHome()}});
 $("canvas-pane").addEventListener("pointermove",function(e){var r=this.getBoundingClientRect(),x=(e.clientX-r.left)/r.width-.5,y=(e.clientY-r.top)/r.height-.5;$("graph").style.setProperty("--gx",(x*10)+"px");$("graph").style.setProperty("--gy",(y*8)+"px")});
 
-function health(){fetch("/health",{cache:"no-store"}).then(function(r){if(!r.ok)throw Error("offline");return r.json()}).then(function(h){MODE="live";$("status").classList.remove("demo");$("status-text").textContent="LIVE / CONNECTED";var txt=JSON.stringify(h),pm=txt.match(/"paper_count"\s*:\s*(\d+)/),cm=txt.match(/"chunk_count"\s*:\s*(\d+)/);if(pm)$("home-papers").textContent=pm[1];if(cm)$("home-chunks").textContent=Number(cm[1]).toLocaleString()}).catch(function(){MODE="demo";$("status").classList.add("demo");$("status-text").textContent="DEMO / LOCAL"})}
+var LIVE={cats:[],papers:null,kbReady:false};
+function setStatus(live,text){$("status").classList.toggle("demo",!live);$("status-text").textContent=text}
+function health(){
+  fetch("/health",{cache:"no-store"}).then(function(r){if(!r.ok)throw Error("offline");return r.json()})
+  .then(function(){MODE="live";setStatus(true,"LIVE / CONNECTED");return fetch(BASE+"/categories",{cache:"no-store"})})
+  .then(function(r){if(!r.ok)throw Error("nokb");return r.json()})
+  .then(function(b){var list=(b&&b.categories)||[];LIVE.cats=list;LIVE.kbReady=true;LIVE.papers=list.reduce(function(a,c){return a+(c.paper_count||0)},0);
+    $("home-papers").textContent=String(LIVE.papers);$("home-chunks").textContent="—";setStatus(true,LIVE.papers?"LIVE / "+LIVE.papers+" PAPERS":"LIVE / EMPTY KB")})
+  .catch(function(e){if(e&&e.message==="nokb"){LIVE.kbReady=false;setStatus(true,"API / NO KB");return}
+    MODE="demo";setStatus(false,"DEMO / LOCAL")})}
 health();setTimeout(health,30000);
 
 /* monochrome orbital particle field */
