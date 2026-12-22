@@ -63,7 +63,11 @@
 
   /* ───────── 左：会话 ───────── */
   .rail{display:flex;flex-direction:column;min-height:0;overflow:hidden;
-    background:var(--side);border-right:1px solid var(--hair-soft)}
+    border-right:1px solid var(--hair-soft);
+    background-color:var(--side);
+    background-image:linear-gradient(180deg,rgba(246,246,248,.28),rgba(246,246,248,.58)),
+      url("https://media.doubao.com/space/api/box/stream/download/all_by_mount_point/VfLUbLOSGoQVE3xC4mWcsm7VnSc");
+    background-size:cover,cover;background-position:center,center;background-repeat:no-repeat}
   .brand{display:flex;align-items:center;gap:9px;padding:18px 18px 14px}
   .seal{width:24px;height:24px;flex:none;border-radius:6px;background:var(--ink);
     color:#fff;display:grid;place-items:center;font:600 11px var(--mono)}
@@ -112,7 +116,9 @@
 
   /* ───────── 中：一张白纸 ───────── */
   .main{display:flex;flex-direction:column;min-width:0;min-height:0;
-    background:var(--paper)}
+    background-color:#fff;
+    background-image:url("https://media.doubao.com/space/api/box/stream/download/all_by_mount_point/RhTCbpG67ouIimxaKnecqicBnRh");
+    background-size:256px 256px;background-position:0 0;background-repeat:repeat}
   .topbar{height:60px;flex:none;display:flex;align-items:center;gap:8px;
     padding:0 max(40px, calc((100% - 684px) / 2));background:none;border:0;box-shadow:none;
     position:relative;z-index:20;border-radius:0}
@@ -170,7 +176,7 @@
     margin:18px 0 16px;color:var(--ink);white-space:pre-line}
   .intro p{font-size:14.5px;line-height:1.9;color:var(--ink-3);margin:0 0 40px;
     max-width:34em}
-  .exlist{border-top:1px solid var(--hair-soft)}
+  .exlist{margin-top:34px;border-top:1px solid var(--hair-soft)}
   .exrow{display:grid;grid-template-columns:26px minmax(0,1fr) 16px;gap:12px;
     align-items:center;width:100%;padding:14px 0;border:0;
     border-bottom:1px solid var(--hair-soft);background:none;text-align:left;
@@ -340,7 +346,11 @@
 
   /* ───────── 右：来源 ───────── */
   .sources{display:flex;flex-direction:column;min-height:0;overflow:hidden;
-    background:var(--panel);border-left:1px solid var(--hair-soft)}
+    border-left:1px solid var(--hair-soft);
+    background-color:var(--panel);
+    background-image:linear-gradient(180deg,rgba(250,250,251,.44),rgba(250,250,251,.74)),
+      url("https://media.doubao.com/space/api/box/stream/download/all_by_mount_point/Qjgwb4VaYojbAvxBmpycgnPnnVd");
+    background-size:cover,185% auto;background-position:center,center;background-repeat:no-repeat}
   .srhead{padding:22px 18px 10px;font-size:11px;font-weight:500;color:var(--ink-4);
     display:flex;justify-content:space-between;align-items:center}
   .srlist{flex:1;overflow:auto;padding:0 8px 12px;min-height:0}
@@ -539,7 +549,7 @@
     <div class="vk">research evidence agent</div>
     <h1 class="vh">先有证据，
 再谈结论。</h1>
-    <p class="vp">本地文献库优先检索，范围在打分前生效。每条结论标注 [n]，可回溯到原文页码；证据不足时直接说没有。</p>
+    <p class="vp">问一个问题，答案直接从你自己的论文库里取。</p>
     <button class="enter" id="enter" type="button"><span>进入工作区</span><span class="ar">→</span></button>
   </div>
 </div>
@@ -950,9 +960,6 @@
     box.appendChild(el("div", "kicker", "research evidence agent"));
     var h = el("h1", null, "问一个问题，\n答案带页码。");
     box.appendChild(h);
-    box.appendChild(el("p", null,
-      "本地文献库优先，不够再联网补齐。每条事实都标 [n] 引用，能回溯到原文页码；" +
-      "证据不足时明确拒答。检索范围在打分前生效，模型改不掉你选的范围。"));
     var list = el("div", "exlist");
     DEMO.examples.forEach(function(q, i){
       var b = el("button", "exrow");
