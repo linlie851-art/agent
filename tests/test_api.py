@@ -8,6 +8,16 @@ from __future__ import annotations
 
 import pytest
 
+from pathlib import Path
+
+_STATIC_UI = Path(__file__).resolve().parents[1] / "src/paper_evidence_qa/api/static/index.html"
+
+
+def _ui() -> str:
+    """界面源码：单文件 HTML，集中读取便于断言。"""
+    return _STATIC_UI.read_text(encoding="utf-8")
+
+
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -105,16 +115,17 @@ def test_health(client) -> None:  # noqa: ANN001
 
 
 def test_index_serves_ui(client) -> None:  # noqa: ANN001
-    """GET / 返回对话式单页界面，且零外部依赖（不引用 CDN）。"""
+    """GET / 返回证据画布单页界面，且零外部依赖（不引用 CDN）。"""
     c, _ = client
     resp = c.get("/")
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
     body = resp.text
-    assert "PaperRAG" in body
-    assert "Ask a question" in body  # 底部输入框
-    assert "New Chat" in body  # 左侧会话列表
+    assert "PAPER—QA" in body
+    assert "你想验证什么" in body  # 首屏查询框
     assert "cdn" not in body.lower()  # 断网也能用
+
+
 
 
 def test_session_reuses_registry() -> None:
@@ -339,79 +350,49 @@ def test_chat_response_carries_papers_from_last_search() -> None:
 
 
 def test_ui_papers_have_preview_and_links() -> None:
-    """检索结果卡片：每篇论文有「预览」弹窗与可点击外链，且结果随回答保存。"""
-    from pathlib import Path
-
-    html = (
-        Path(__file__).resolve().parents[1]
-        / "src/paper_evidence_qa/api/static/index.html"
-    ).read_text(encoding="utf-8")
-    assert "function makePapers" in html and "function openPreview" in html
-    assert 'id="mask"' in html and 'id="modal"' in html
+    """论文详情：节点与引用可点开弹窗，外链经过 http(s) 白名单过滤。"""
+    html = _ui()
+    assert "function openPaper" in html and "paper-modal" in html
+    assert "paper-abstract" in html
     assert 'target="_blank"' in html and 'rel="noopener noreferrer"' in html
-    assert "reply.papers=body.papers" in html
-    assert "safeUrl" in html and "https?" in html  # 链接协议白名单
-    assert "m.papers" in html
+    assert "reply.papers=b.papers" in html
+    assert "function safeUrl" in html and "https?" in html
+
+
 
 
 def test_ui_send_uses_session_object_not_id() -> None:
-    """回归 BUG-011：界面 send() 不能把 ensureActive() 返回的 id 当会话对象用。
+    """回归 BUG-011：ask() 必须持有会话对象再读写 messages，不能拿 id 当对象。
 
-    ensureActive() 返回的是会话 id（字符串），会话对象在 state.sessions[sid]。
-    若写成 `var session=ensureActive()` 再访问 session.messages，会在读取 length
-    时抛 TypeError，导致点击发送完全无反应。此守卫断言 send() 先用 id 取对象。
+    会话对象由 ensureSession() 返回；若把会话 id 当对象访问 messages，
+    会在读取 length 时抛 TypeError，表现为点击发送毫无反应。
     """
-    from pathlib import Path
-
-    html = (
-        Path(__file__).resolve().parents[1]
-        / "src/paper_evidence_qa/api/static/index.html"
-    ).read_text(encoding="utf-8")
-    # 抽取 send 函数体
-    start = html.find("function send(")
-    assert start >= 0, "找不到 send() 函数"
-    end = html.find("\n  }", start)
+    html = _ui()
+    start = html.find("function ask(")
+    assert start >= 0, "找不到 ask() 函数"
+    end = html.find("\n}", start)
     body = html[start:end]
     compact = body.replace(" ", "").replace("\n", "")
-    # 错误模式：ensureActive() 的直接返回值被命名成 session 并访问 .messages
-    assert "varsession=ensureActive()" not in compact, (
-        "send() 把 ensureActive() 的 id 当会话对象了"
-    )
-    # 正确模式：先拿 sid，再从 state.sessions[sid] 取会话对象访问 messages
-    assert "varsession=state.sessions[sid]" in compact, (
-        "send() 必须通过 state.sessions[sid] 访问消息列表"
-    )
+    assert "ensureSession(" in body, "ask() 必须先拿到会话对象"
+    assert "s.messages.push" in compact, "ask() 必须通过会话对象追加消息"
+    assert "ensureActive" not in compact, "不应再出现把 id 当会话对象的旧写法"
+
+
 
 
 def test_ui_send_polls_real_progress() -> None:
-    """界面 send() 必须轮询后端真实进度，而非只靠猜时间。
+    """界面必须轮询后端真实进度，不能只靠猜时间。
 
-    BUG-012 修复：后端已有 ctx.notify（检索/下载/入库/编码各阶段），界面应轮询
-    GET /chat/progress 把真实阶段显示出来；基于时间的文案只作兜底。守卫：
-    - 存在 /chat/progress 轮询请求
-    - 用响应里的 events/phase 更新 thinking 气泡文案
-    - 保留基于时间的兜底（进度端点未返回时仍能看到变化）
-    - fetch 完成后清理定时器
+    后端 ctx.notify 会在检索/下载/入库/编码各阶段发事件，界面用
+    GET /chat/progress 把它们读出来替换 thinking 文案；基于时间的文案只作兜底。
     """
-    from pathlib import Path
+    html = _ui()
+    assert "/chat/progress?session_id=" in html, "缺少 /chat/progress 轮询"
+    assert "reply.progress=ev" in html, "没有把进度响应的 events 写回气泡"
+    assert "clearInterval(timer)" in html, "轮询结束后没有清理定时器"
+    assert "正在建立证据关系" in html, "缺少时间兜底文案"
 
-    html = (
-        Path(__file__).resolve().parents[1]
-        / "src/paper_evidence_qa/api/static/index.html"
-    ).read_text(encoding="utf-8")
-    start = html.find("function send(")
-    end = html.find("\n  }", start)
-    body = html[start:end]
-    compact = body.replace(" ", "").replace("\n", "")
-    # 必须轮询真实进度端点
-    assert "/chat/progress" in body, "send() 必须轮询 /chat/progress 读取真实进度"
-    # 必须用响应里的 events 更新文案
-    assert "events" in body, "send() 必须用进度响应的 events 更新 thinking 气泡"
-    # 保留基于时间的兜底文案
-    assert "setInterval" in compact, "send() 缺少定时器（轮询/兜底都需要）"
-    assert "编码" in body, "兜底提示应说明本地全库编码的可能耗时"
-    # fetch 完成后必须清掉定时器
-    assert "clearInterval" in compact, "send() 完成后必须清除进度定时器"
+
 
 
 # ---------------------------------------------------------------- 检索范围（类别）API
@@ -556,23 +537,20 @@ def test_chat_forwards_scope_to_agent() -> None:
 
 
 def test_ui_has_category_bar_and_custom_scope() -> None:
+    """检索范围：类别来自后端 /categories，另有一个走 /categories/resolve 的自定义词入口。"""
     c = _category_client()
     body = c.get("/").text
-    for token in ("scopebar", "scopepanel", "＋ 自定义…", "/categories/resolve", "custom_scope"):
+    for token in ("data-scope", "custom-input", "＋ 自定义…", "/categories/resolve", "custom_scope"):
         assert token in body, token
+
+
 
 
 def test_ui_renders_markdown_tables_for_compare_answers() -> None:
     """compare_papers 返回 Markdown 表；前端要把连续 | 行渲染成表格，而不是原样显示竖线。"""
     c = _category_client()
     body = c.get("/").text
-    for token in ("renderBody", "mdtable", "splitRow"):
+    for token in ("<table><thead>", "isSep", "heads"):
         assert token in body, token
 
 
-def test_ui_renders_markdown_tables_for_compare_answers() -> None:
-    """compare_papers 返回 Markdown 表；前端要把连续 | 行渲染成表格，而不是原样显示竖线。"""
-    c = _category_client()
-    body = c.get("/").text
-    for token in ("renderBody", "mdtable", "splitRow"):
-        assert token in body, token

@@ -176,6 +176,14 @@ button,textarea,input{font:inherit}button{cursor:pointer}button:focus-visible,te
 .recover{margin-top:26px;padding:13px 20px;border:1px solid var(--line);background:transparent;color:var(--paper);
   font:500 10px var(--mono);letter-spacing:.14em;text-transform:uppercase;cursor:pointer;transition:background .2s,color .2s}
 .recover:hover{background:var(--paper);color:#0b0b0b}
+.custom-scope{display:flex;gap:8px;margin-top:22px;border-top:1px solid var(--line);padding-top:18px}
+.custom-input{flex:1;min-width:0;background:transparent;border:1px solid var(--line);color:var(--paper);padding:11px 13px;
+  font:400 12px var(--sans);outline:none}
+.custom-input::placeholder{color:#666}
+.custom-input:focus{border-color:#8a8a82}
+.cat-add{flex:0 0 auto;border:1px solid var(--line);background:transparent;color:var(--paper);padding:0 16px;cursor:pointer;
+  font:500 10px var(--mono);letter-spacing:.1em;transition:background .2s,color .2s}
+.cat-add:hover{background:var(--paper);color:#0b0b0b}
 @media(max-width:1050px){
   .research{grid-template-columns:minmax(0,1fr) minmax(360px,.9fr)}.pnode{width:150px}.home-stats{display:none}.home-bottom{grid-template-columns:1fr}
   .brand-sub{display:none}.nav{gap:18px}.hero h1{font-size:10vw}
@@ -419,6 +427,22 @@ function pickDemo(text){
 function ensureSession(title){
   var s=current();if(!s){s={id:uid(),title:title||"未命名研究",at:Date.now(),messages:[]};state.sessions.unshift(s);state.active=s.id}return s;
 }
+function safeUrl(u){var v=String(u||"");return /^https?:\/\//i.test(v)?v:""}
+function startProgress(sid,reply){
+  if(MODE!=="live")return function(){};
+  var timer=setInterval(function(){
+    if(!reply.thinking){clearInterval(timer);return}
+    fetch(BASE+"/chat/progress?session_id="+encodeURIComponent(sid),{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(b){
+      if(!b||!reply.thinking)return;var ev=(b.events||[]).slice(-3);if(b.phase&&b.phase!=="idle")ev.push(b.phase+" …");
+      if(ev.length&&ev.join()!==(reply.progress||[]).join()){reply.progress=ev;renderResearch()}
+    }).catch(function(){});
+  },900);
+  return function(){clearInterval(timer)};
+}
+function loadFollowups(sid,reply){
+  fetch(BASE+"/chat/followups",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sid})})
+  .then(function(r){return r.ok?r.json():null}).then(function(b){if(b&&b.ok&&b.suggestions&&b.suggestions.length){reply.suggestions=b.suggestions;save();renderResearch()}}).catch(function(){});
+}
 function ask(text){
   text=String(text||"").trim();if(!text){toast("先输入一个研究问题");return}if(busy){toast("当前研究尚未完成");return}
   var s=ensureSession(text.slice(0,34));if(!s.messages.length)s.title=text.slice(0,34);s.at=Date.now();
@@ -428,10 +452,12 @@ function ask(text){
     setTimeout(function(){reply.progress=["正在检索 128 篇论文","正在重排证据块"] ;renderResearch()},550);
     setTimeout(function(){var d=pickDemo(text);reply.thinking=false;reply.content=d.reply;reply.papers=d.papers;reply.steps=d.steps;reply.suggestions=d.followups;delete reply.progress;busy=false;save();renderResearch()},1550);return;
   }
-  var payload={message:text,session_id:s.id};if(scope.label)payload.collection=scope.label;
+  var payload={message:text,session_id:s.id};
+  if(scope.custom)payload.custom_scope=scope.custom;else if(scope.label)payload.collection=scope.label;
+  var stopPoll=startProgress(s.id,reply);
   fetch(BASE+"/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}).then(function(r){if(!r.ok)throw Error("HTTP "+r.status);return r.json()}).then(function(b){
-    reply.thinking=false;delete reply.progress;if(b.ok){reply.content=b.reply||"（空回答）";reply.steps=b.steps||[];reply.papers=b.papers||[]}else{reply.error=true;reply.content=b.reply||"请求失败";reply.papers=[]}save();renderResearch();
-  }).catch(function(e){reply.thinking=false;reply.error=true;reply.papers=[];var m=String(e.message||"");
+    stopPoll();reply.thinking=false;delete reply.progress;if(b.ok){reply.content=b.reply||"（空回答）";reply.steps=b.steps||[];reply.papers=b.papers||[];loadFollowups(s.id,reply)}else{reply.error=true;reply.content=b.reply||"请求失败";reply.papers=[]}save();renderResearch();
+  }).catch(function(e){stopPoll();reply.thinking=false;reply.error=true;reply.papers=[];var m=String(e.message||"");
     if(m.indexOf("Failed to fetch")>-1||m.indexOf("NetworkError")>-1||m==="offline"){reply.content="连不上后端。请确认 uvicorn 已在本机 8000 端口启动，本界面就会自动转为实时模式。"}
     else{reply.content="后端已经连上，但问答链路还没就绪（HTTP "+m.replace("HTTP ","")+"）。\n\n通常是这三件事缺一件：\n1. 项目根目录 .env 里没有 DEEPSEEK_API_KEY\n2. data/models/bge-m3/ 下没有 BGE-M3 权重\n3. data/kb.sqlite3 还是空库\n\n补齐后刷新页面即可，本轮不会丢。"}
     reply.recover=true;save();renderResearch()}).finally(function(){busy=false});
@@ -473,7 +499,7 @@ function renderGraph(papers){
     b.innerHTML='<span class="num"><span>EVIDENCE / '+String(p.index||i+1).padStart(2,"0")+'</span><span class="'+(p.in_library?"inlib":"")+'">'+(p.in_library?"● LIB":"○ ABS")+'</span></span><span class="title">'+esc(p.title)+'</span><span class="meta">'+esc(p.first_author||"UNKNOWN")+' · '+esc(p.year||"—")+' · '+esc(p.venue||"")+'</span>';nodes.appendChild(b)});
 }
 function openPaper(n){var s=current(),a=s&&lastAnswer(s),p=a&&(a.papers||[]).find(function(x,i){return String(x.index||i+1)===String(n)});if(!p){toast("该引用没有可用详情");return}
-  var links=(p.links||[]).map(function(l){return'<a class="paper-link" target="_blank" rel="noreferrer" href="'+esc(l.url)+'">'+esc(l.label||"SOURCE")+' ↗</a>'}).join(" · ");
+  var links=(p.links||[]).map(function(l){var u=safeUrl(l.url);return u?'<a class="paper-link" target="_blank" rel="noopener noreferrer" href="'+esc(u)+'">'+esc(l.label||"SOURCE")+' ↗</a>':""}).join(" · ");
   showOverlay('<div class="paper-modal"><button class="close" data-close>×</button><div class="paper-num">EVIDENCE / '+String(p.index||n).padStart(2,"0")+'</div><h2 class="paper-title">'+esc(p.title)+'</h2><div class="paper-meta">'+esc(p.first_author||"未知作者")+(p.author_count?' 等 '+p.author_count+' 人':'')+' · '+esc(p.year||"—")+' · '+esc(p.venue||"")+'<br>CITATIONS '+esc(p.citation_count||0)+' · '+(p.in_library?'FULL TEXT IN LIBRARY':'ABSTRACT ONLY')+'</div><div class="paper-abstract">'+esc(p.abstract||"这篇论文暂时没有摘要。")+'</div>'+links+'</div>',true)}
 function showOverlay(html,center){var root=$("overlay-root");root.innerHTML='<div class="overlay'+(center?' center':'')+'">'+html+'</div>';var ov=root.firstChild;ov.addEventListener("click",function(e){if(e.target===ov||e.target.hasAttribute("data-close"))root.innerHTML=""})}
 function showHistory(){var html='<div class="drawer"><div class="overlay-head"><span class="overlay-title">RESEARCH HISTORY / '+state.sessions.length+'</span><button class="close" data-close>×</button></div>';
@@ -483,8 +509,10 @@ function showLibrary(){var html='<div class="drawer"><div class="overlay-head"><
   var cats=(MODE==="live")?(LIVE.cats||[]):DEMO.categories;
   cats.forEach(function(c){html+='<button class="cat" data-scope="'+esc(c.label)+'"><span>'+esc(c.label)+'</span><span>'+c.paper_count+' ↗</span></button>'});
   if(!cats.length)html+='<div class="library-note">知识库暂时没有可选类别。把论文入库后这里会自动出现；也可以先用示例数据浏览界面。</div>';
-  else html+='<div class="library-note">选择类别后，下一轮检索会限制在该范围内。再次选择「全部研究文献」即可恢复。</div>';html+='</div>';showOverlay(html,false)}
-var scope={label:""};
+  else html+='<div class="library-note">选择类别后，下一轮检索会限制在该范围内。再次选择「全部研究文献」即可恢复。</div>';
+  html+='<div class="custom-scope"><input class="custom-input" id="custom-input" maxlength="40" placeholder="自定义检索词，例如 chunk size"><button class="cat-add" data-resolve>＋ 自定义…</button></div>';
+  html+='</div>';showOverlay(html,false)}
+var scope={label:"",custom:""};
 function newHome(){state.active=null;setView(false);$("nav-canvas").classList.add("on");$("home-input").focus()}
 
 $("home-form").addEventListener("submit",function(e){e.preventDefault();ask($("home-input").value)});$("command-form").addEventListener("submit",function(e){e.preventDefault();ask($("command-input").value)});
@@ -492,7 +520,25 @@ $("home-form").addEventListener("submit",function(e){e.preventDefault();ask($("h
 DEMO.examples.forEach(function(q){var b=document.createElement("button");b.className="example";b.textContent=q;b.onclick=function(){ask(q)};$("examples").appendChild(b)});
 $("new-query").onclick=newHome;$("brand").onclick=newHome;$("nav-canvas").onclick=function(){if(current()&&lastUser(current())){setView(true);renderResearch()}else newHome()};$("nav-library").onclick=showLibrary;$("scope-btn").onclick=showLibrary;$("nav-history").onclick=showHistory;
 $("copy-answer").onclick=function(){var s=current(),a=s&&lastAnswer(s);if(!a||!a.content)return toast("还没有可复制的回答");if(navigator.clipboard)navigator.clipboard.writeText(a.content).then(function(){toast("回答已复制")}).catch(function(){toast("复制失败")});else toast("当前环境不支持复制")};
-document.addEventListener("click",function(e){var p=e.target.closest("[data-paper]");if(p){openPaper(p.dataset.paper);return}var sess=e.target.closest("[data-session]");if(sess){var del=e.target.closest("[data-delete]");var id=sess.dataset.session;if(del){state.sessions=state.sessions.filter(function(s){return s.id!==id});save();showHistory();return}state.active=id;save();$("overlay-root").innerHTML="";setView(true);renderResearch();return}var sc=e.target.closest("[data-scope]");if(sc){scope.label=sc.dataset.scope;$("scope-btn").textContent="SCOPE / "+(scope.label||"全部");$("overlay-root").innerHTML="";toast(scope.label?"研究范围："+scope.label:"已恢复全部文献")}});
+document.addEventListener("click",function(e){var p=e.target.closest("[data-paper]");if(p){openPaper(p.dataset.paper);return}var sess=e.target.closest("[data-session]");if(sess){var del=e.target.closest("[data-delete]");var id=sess.dataset.session;if(del){state.sessions=state.sessions.filter(function(s){return s.id!==id});save();showHistory();return}state.active=id;save();$("overlay-root").innerHTML="";setView(true);renderResearch();return}var sc=e.target.closest("[data-scope]");if(sc){scope.label=sc.dataset.scope;scope.custom="";$("scope-btn").textContent="SCOPE / "+(scope.label||"全部");$("overlay-root").innerHTML="";toast(scope.label?"研究范围："+scope.label:"已恢复全部文献")}});
+document.addEventListener("click",function(e){
+  var rb=e.target.closest("[data-resolve]");
+  if(rb){
+    var el=$("custom-input"),words=el?String(el.value||"").trim():"";
+    if(!words){toast("先输入一个研究范围词");return}
+    if(MODE!=="live"){scope.label=words;scope.custom=words;$("scope-btn").textContent="SCOPE / "+words;$("overlay-root").innerHTML="";toast("研究范围："+words);return}
+    fetch(BASE+"/categories/resolve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:words})})
+    .then(function(r){return r.ok?r.json():null}).then(function(b){
+      if(!b){toast("范围解析失败，稍后再试");return}
+      if(b.kind==="category"&&b.category){scope.label=b.category.label;scope.custom=""}
+      else if(b.kind==="none"){toast(b.message||"库里没有匹配的文献，换个词试试");return}
+      else{scope.label=b.text||words;scope.custom=b.text||words}
+      $("scope-btn").textContent="SCOPE / "+scope.label;$("overlay-root").innerHTML="";
+      toast("研究范围："+scope.label+"（"+(b.matched_count||0)+" 篇匹配）");
+    }).catch(function(){toast("范围解析失败，稍后再试")});
+    return;
+  }
+});
 document.addEventListener("click",function(e){if(!e.target.closest("[data-recover]"))return;MODE="demo";setStatus(false,"DEMO / LOCAL");var s=current(),q=s&&lastUser(s);if(q){s.messages.pop();save();ask(q.content)}});
 document.addEventListener("keydown",function(e){if(e.key==="Escape")$("overlay-root").innerHTML="";if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();newHome()}});
 $("canvas-pane").addEventListener("pointermove",function(e){var r=this.getBoundingClientRect(),x=(e.clientX-r.left)/r.width-.5,y=(e.clientY-r.top)/r.height-.5;$("graph").style.setProperty("--gx",(x*10)+"px");$("graph").style.setProperty("--gy",(y*8)+"px")});

@@ -396,17 +396,16 @@ def test_followups_requires_session_id() -> None:
 
 class TestFollowUpUi:
     def test_ui_renders_followup_chips_and_sends_on_click(self) -> None:
+        """界面把后端追问建议渲染成可点 chip，点击走同一条 ask() 路径。"""
         html = (
             Path(__file__).resolve().parents[1]
             / "src/paper_evidence_qa/api/static/index.html"
         ).read_text(encoding="utf-8")
-        assert "function makeFollowUps" in html
-        assert "function requestFollowUps" in html
+        assert "function renderFollows" in html
+        assert "function loadFollowups" in html
         assert "/chat/followups" in html
         assert "reply.suggestions" in html
-        # 只给最后一条消息挂建议
-        assert "isLast && m.suggestions" in html
-        assert "idx===msgs.length-1" in html
-        # 点 chip 走同一条 send 路径
-        assert "b.onclick=function(){ send(q); }" in html
-        assert 'function send(preset)' in html
+        # 建议只在最后一轮回答下展示
+        assert "a.thinking||!a.suggestions" in html.replace(" ", "")
+        # 点 chip 走同一条 ask 路径
+        assert "function(){ask(q)}" in html.replace(" ", "")
