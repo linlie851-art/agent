@@ -140,7 +140,9 @@ python -m uvicorn paper_evidence_qa.api.app:app --host 127.0.0.1 --port 8000
 ./run.sh          # macOS / Linux，然后打开 http://127.0.0.1:8000
 ```
 
-Windows PowerShell：
+Windows 最省事：**双击根目录里的 `start.bat`**（它就是下面那条 PowerShell 的包装，不用改执行策略）。
+
+也可以在 PowerShell 里跑：
 
 ```powershell
 .\run.ps1              # 只装界面/API 最小依赖，够看界面

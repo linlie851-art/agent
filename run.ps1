@@ -1,4 +1,4 @@
-# 一键启动（Windows PowerShell）
+﻿# 一键启动（Windows PowerShell）
 # 用法：在本文件夹里打开 PowerShell，执行  .\run.ps1
 # 首次只装运行界面/API 的最小依赖；要跑真实问答再执行  .\run.ps1 -Full
 
