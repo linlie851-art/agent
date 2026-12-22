@@ -137,8 +137,24 @@ python -m uvicorn paper_evidence_qa.api.app:app --host 127.0.0.1 --port 8000
 一键启动（自动建虚拟环境、装依赖、生成 `.env`）：
 
 ```bash
-./run.sh          # 然后打开 http://127.0.0.1:8000
+./run.sh          # macOS / Linux，然后打开 http://127.0.0.1:8000
 ```
+
+Windows PowerShell：
+
+```powershell
+.\run.ps1              # 只装界面/API 最小依赖，够看界面
+.\run.ps1 -Full        # 装完整依赖（docling / torch），能跑真实问答
+```
+
+被系统拦下（"禁止运行脚本"）时，用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run.ps1
+```
+
+> 根目录指**包含 `pyproject.toml`、`README.md`、`src/`、`tests/` 的那一层**，不是 `src/paper_evidence_qa/` 里面。
+> 不想用脚本就手打三行：`python -m venv .venv` → `.venv\Scripts\python -m pip install fastapi uvicorn "pydantic>=2.10" httpx numpy pypdf` → `$env:PYTHONPATH="src"; .venv\Scripts\python -m uvicorn paper_evidence_qa.api.app:app --port 8000`
 
 ### 命令行对话
 
